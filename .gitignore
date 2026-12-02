@@ -1,0 +1,17 @@
+mercadopago_secrets.json
+cita_pro.secret
+.env
+.env.*
+*.db
+*.db-*
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.bak
+*.backup
+*.respaldo*
+app_respaldo.py
+configurar_mp.py
+INFORME_AUDITORIA.txt
+auditoria.py
