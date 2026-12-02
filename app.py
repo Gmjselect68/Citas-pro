@@ -186,32 +186,13 @@ def preparar():
         )
     """)
 
-    ahora_prueba = datetime.now()
-    for negocio_prueba in con.execute("SELECT id FROM negocios").fetchall():
-        existe = con.execute(
-            "SELECT id FROM suscripciones WHERE business_id=?",
-            (negocio_prueba["id"],)
-        ).fetchone()
-        if not existe:
-            fin_prueba = ahora_prueba + timedelta(days=7)
-            con.execute("""
-                INSERT INTO suscripciones
-                (business_id,plan,estado,fecha_inicio,fecha_fin)
-                VALUES(?,?,?,?,?)
-            """, (
-                negocio_prueba["id"], "prueba", "activa",
-                ahora_prueba.strftime("%Y-%m-%d %H:%M:%S"),
-                fin_prueba.strftime("%Y-%m-%d %H:%M:%S")
-            ))
-            con.execute("""
-                INSERT INTO historial_suscripciones
-                (business_id,evento,plan,detalle,fecha)
-                VALUES(?,?,?,?,?)
-            """, (
-                negocio_prueba["id"], "prueba_iniciada", "prueba",
-                "Prueba gratuita de 7 días",
-                ahora_prueba.strftime("%Y-%m-%d %H:%M:%S")
-            ))
+    ahora_sin_plan = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for negocio_sin_plan in con.execute("SELECT id FROM negocios").fetchall():
+        con.execute("""
+            INSERT OR IGNORE INTO suscripciones
+            (business_id,plan,estado,fecha_inicio,fecha_fin)
+            VALUES(?, 'mensual', 'pendiente', ?, ?)
+        """, (negocio_sin_plan["id"], ahora_sin_plan, ahora_sin_plan))
 
     con.execute("CREATE INDEX IF NOT EXISTS idx_historial_suscripciones ON historial_suscripciones(business_id,fecha)")
 
@@ -602,7 +583,7 @@ def suscripcion_vencida():
     <title>Suscripción CITA PRO</title>{{estilo|safe}}</head>
     <body><header><h1>CITA PRO</h1></header><main><div class="card">
     <h2>Tu periodo de prueba terminó o tu suscripción no está activa</h2>
-    <p>Inscripción: <b>$39 MXN</b> pago único.</p>
+    <p>Inscripción: <b>$50 MXN</b> pago único.</p>
     <p>Después de confirmar la inscripción, podrás autorizar un mes gratis.
     Al terminar, se cobrarán automáticamente <b>$100 MXN al mes</b>
     a la tarjeta autorizada. Puedes cancelar la suscripción desde Mercado Pago.</p>
@@ -611,13 +592,202 @@ def suscripcion_vencida():
       <label>Correo electrónico para tu suscripción</label>
       <input type="email" name="email" required placeholder="tucorreo@ejemplo.com">
       <p>Usa el mismo correo cuando Mercado Pago te pida autorizar la mensualidad.</p>
-      <button>Continuar al pago de inscripción ($39)</button>
+      <button>Continuar al pago de inscripción ($50)</button>
     </form>
     {% else %}
     <p><a href="/login">Inicia sesión como propietario</a> para continuar.</p>
     {% endif %}
     </div></main></body></html>
     """, estilo=ESTILO, puede_pagar=puede_pagar)
+
+
+
+@app.route("/registro", methods=["GET", "POST"])
+def registro_publico():
+    mensaje = ""
+    con = None
+
+    if request.method == "POST":
+        nombre = request.form.get("nombre", "").strip()
+        telefono = request.form.get("telefono", "").strip()
+        usuario = request.form.get("usuario", "").strip()
+        password = request.form.get("password", "")
+        email = request.form.get("email", "").strip().lower()
+        apertura = request.form.get("apertura", "09:00")
+        cierre = request.form.get("cierre", "20:00")
+        dias = request.form.getlist("dias_laborales")
+
+        try:
+            desde = datetime.strptime(apertura, "%H:%M")
+            hasta = datetime.strptime(cierre, "%H:%M")
+            validos = {"0", "1", "2", "3", "4", "5", "6"}
+
+            if not nombre or not telefono or not usuario:
+                raise ValueError("Completa todos los datos del negocio.")
+            if len(password) < 8:
+                raise ValueError("La contraseña debe tener al menos 8 caracteres.")
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                raise ValueError("Escribe un correo electrónico válido.")
+            if desde >= hasta:
+                raise ValueError("Revisa el horario de apertura y cierre.")
+            if not dias or any(d not in validos for d in dias):
+                raise ValueError("Selecciona los días de atención.")
+
+            dias = ",".join(sorted(set(dias), key=int))
+            con = db()
+            con.execute("BEGIN IMMEDIATE")
+
+            if con.execute(
+                "SELECT 1 FROM administradores WHERE usuario=?", (usuario,)
+            ).fetchone():
+                raise ValueError("Ese nombre de usuario ya está registrado.")
+
+            base = slugificar(nombre)
+            slug = base
+            numero = 2
+            while con.execute(
+                "SELECT 1 FROM negocios WHERE slug=?", (slug,)
+            ).fetchone():
+                slug = base + "-" + str(numero)
+                numero += 1
+
+            from werkzeug.security import generate_password_hash
+
+            cur = con.execute("""
+                INSERT INTO negocios
+                (nombre, telefono, apertura, cierre, dias_laborales, slug)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (nombre[:100], telefono[:20], apertura, cierre, dias, slug))
+
+            nuevo_id = cur.lastrowid
+            cur_admin = con.execute("""
+                INSERT INTO administradores
+                (usuario, password_hash, business_id, is_superadmin)
+                VALUES (?, ?, ?, 0)
+            """, (usuario, generate_password_hash(password), nuevo_id))
+
+            ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            con.execute("""
+                INSERT INTO suscripciones
+                (business_id, plan, estado, fecha_inicio, fecha_fin)
+                VALUES (?, 'mensual', 'pendiente', ?, ?)
+            """, (nuevo_id, ahora, ahora))
+
+            con.commit()
+            admin_id = cur_admin.lastrowid
+            con.close()
+            con = None
+
+            session.clear()
+            session["admin_id"] = admin_id
+            session["business_id"] = nuevo_id
+            session["is_superadmin"] = False
+
+            return render_template_string("""
+            <!DOCTYPE html>
+            <html lang="es">
+            <head>
+              <meta charset="UTF-8">
+              <meta name="viewport" content="width=device-width,initial-scale=1">
+              {{ estilo|safe }}
+            </head>
+            <body>
+              <header><h1>CITA PRO</h1></header>
+              <main><div class="card">
+                <h2>¡Negocio registrado!</h2>
+                <p>Tu cuenta se creó correctamente.</p>
+                <p>Inscripción: <b>$50 MXN</b>, pago único.</p>
+                <p>Después de pagar y autorizar la suscripción tendrás
+                <b>un mes gratis</b>. Al terminar, se cobrarán
+                automáticamente <b>$100 MXN mensuales</b>.</p>
+                <form method="POST" action="/mp/iniciar-inscripcion">
+                  <input type="hidden" name="email" value="{{ email }}">
+                  <button>Continuar al pago de inscripción ($50)</button>
+                </form>
+              </div></main>
+            </body>
+            </html>
+            """, estilo=ESTILO, email=email)
+
+        except ValueError as e:
+            if con is not None:
+                if con.in_transaction:
+                    con.rollback()
+                con.close()
+                con = None
+            mensaje = str(e)
+        except sqlite3.IntegrityError:
+            if con is not None:
+                if con.in_transaction:
+                    con.rollback()
+                con.close()
+                con = None
+            mensaje = "El usuario o los datos del negocio ya están registrados."
+        except Exception:
+            if con is not None:
+                if con.in_transaction:
+                    con.rollback()
+                con.close()
+            raise
+
+    return render_template_string("""
+    <!DOCTYPE html>
+    <html lang="es">
+    <head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      {{ estilo|safe }}
+    </head>
+    <body>
+      <header><h1>CITA PRO</h1></header>
+      <main><div class="card">
+        <h2>Registrar mi negocio</h2>
+        <p>{{ mensaje }}</p>
+        <form method="POST">
+          <label>Nombre del negocio</label>
+          <input name="nombre" required maxlength="100">
+
+          <label>WhatsApp del negocio</label>
+          <input name="telefono" required maxlength="20">
+
+          <label>Correo electrónico</label>
+          <input type="email" name="email" required>
+
+          <label>Nombre de usuario para ingresar</label>
+          <input name="usuario" required autocomplete="username">
+
+          <label>Contraseña (mínimo 8 caracteres)</label>
+          <input type="password" name="password" required minlength="8"
+                 autocomplete="new-password">
+
+          <label>Hora de apertura</label>
+          <input type="time" name="apertura" value="09:00" required>
+
+          <label>Hora de cierre</label>
+          <input type="time" name="cierre" value="20:00" required>
+
+          <label>Días de atención</label>
+          {% for numero, dia in dias %}
+            <label style="display:block">
+              <input type="checkbox" name="dias_laborales" value="{{ numero }}"
+                     style="width:auto">
+              {{ dia }}
+            </label>
+          {% endfor %}
+
+          <button type="submit">Guardar negocio y continuar</button>
+        </form>
+        <p><a href="/login">Ya tengo una cuenta</a></p>
+      </div></main>
+    </body>
+    </html>
+    """, estilo=ESTILO, mensaje=mensaje,
+    dias=[
+        ("0", "Lunes"), ("1", "Martes"), ("2", "Miércoles"),
+        ("3", "Jueves"), ("4", "Viernes"), ("5", "Sábado"),
+        ("6", "Domingo")
+    ])
+
 
 
 @app.route("/login", methods=["GET","POST"])
@@ -654,7 +824,9 @@ def login():
     <label>Usuario</label><input name="usuario" required autocomplete="username">
     <label>Contraseña</label><input type="password" name="password" required autocomplete="current-password">
     <button>Iniciar sesión</button>
-    </form></div></main></body></html>
+    </form>
+    <p><a href="/registro"><button type="button">Registrarme</button></a></p>
+    </div></main></body></html>
     """, estilo=ESTILO, mensaje=mensaje)
 
 @app.route("/logout", methods=["POST"])
@@ -1001,20 +1173,12 @@ def negocios():
                 VALUES(?,?,?,0)
             """, (usuario,generate_password_hash(password),nuevo_id))
 
-            inicio_prueba = datetime.now()
-            fin_prueba = inicio_prueba + timedelta(days=7)
-
+            fecha_pendiente = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             con.execute("""
                 INSERT INTO suscripciones
                 (business_id,plan,estado,fecha_inicio,fecha_fin)
-                VALUES(?,?,?,?,?)
-            """, (
-                nuevo_id,
-                "prueba",
-                "activa",
-                inicio_prueba.strftime("%Y-%m-%d %H:%M:%S"),
-                fin_prueba.strftime("%Y-%m-%d %H:%M:%S")
-            ))
+                VALUES(?, 'mensual', 'pendiente', ?, ?)
+            """, (nuevo_id, fecha_pendiente, fecha_pendiente))
 
             con.commit()
             mensaje = "Negocio creado. Su página pública es: /b/" + slug
@@ -1067,7 +1231,7 @@ def panel_suscripciones():
         ahora = datetime.now()
         inicio = ahora.strftime("%Y-%m-%d %H:%M:%S")
 
-        # Registrar pruebas para negocios antiguos sin suscripción.
+        # Registrar negocios antiguos sin suscripción como pendientes.
         negocios_sin_plan = con.execute("""
             SELECT id FROM negocios
             WHERE id NOT IN (
@@ -1076,15 +1240,11 @@ def panel_suscripciones():
         """).fetchall()
 
         for negocio in negocios_sin_plan:
-            fin = ahora + timedelta(days=7)
             con.execute("""
-                INSERT INTO suscripciones
+                INSERT OR IGNORE INTO suscripciones
                 (business_id,plan,estado,fecha_inicio,fecha_fin)
-                VALUES(?,?,?,?,?)
-            """, (
-                negocio["id"], "prueba", "activa", inicio,
-                fin.strftime("%Y-%m-%d %H:%M:%S")
-            ))
+                VALUES(?, 'mensual', 'pendiente', ?, ?)
+            """, (negocio["id"], inicio, inicio))
 
         # Marcar vencimientos sin alterar negocios suspendidos.
         con.execute("""
@@ -1435,7 +1595,7 @@ def mp_procesar_pago(payment_id):
     except (TypeError, ValueError):
         return False, "Monto inválido"
 
-    if round(monto, 2) != 39.00 or pago.get("currency_id") != "MXN":
+    if round(monto, 2) != 50.00 or pago.get("currency_id") != "MXN":
         return False, "El monto o la moneda no coinciden"
 
     con = db()
@@ -1486,7 +1646,7 @@ def mp_iniciar_inscripcion():
         con.execute("""
             INSERT INTO pagos_cita_pro
             (referencia,business_id,tipo,monto,moneda,estado,email_pagador,creado,actualizado)
-            VALUES(?,?,'inscripcion',39,'MXN','pendiente',?,?,?)
+            VALUES(?,?,'inscripcion',50,'MXN','pendiente',?,?,?)
         """, (referencia, business_id, email, ahora, ahora))
         con.commit()
         con.close()
@@ -1497,7 +1657,7 @@ def mp_iniciar_inscripcion():
                 "description": "Pago único de inscripción",
                 "quantity": 1,
                 "currency_id": "MXN",
-                "unit_price": 39
+                "unit_price": 50
             }],
             "external_reference": referencia,
             "payer": {"email": email},
