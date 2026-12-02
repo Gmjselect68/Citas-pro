@@ -1532,43 +1532,72 @@ def mp_iniciar_inscripcion():
         app.logger.exception("Error creando checkout de inscripción")
         return "No se pudo crear el pago: " + str(e), 503
 
+
+def mp_crear_suscripcion(referencia):
+    """Crea una suscripción individual vinculada a una inscripción pagada."""
+    con = db()
+    orden = con.execute("""
+        SELECT * FROM pagos_cita_pro
+        WHERE referencia=? AND tipo='inscripcion' AND estado='aprobado'
+    """, (referencia,)).fetchone()
+    con.close()
+
+    if not orden:
+        raise RuntimeError("No existe una inscripción aprobada para esta referencia")
+
+    if orden["mp_preapproval_id"]:
+        existente = mp_obtener_preapproval(orden["mp_preapproval_id"])
+        if existente.get("init_point"):
+            return existente
+
+    plan = mp_obtener_o_crear_plan()
+    base = mp_base_url()
+    payload = {
+        "preapproval_plan_id": str(plan["id"]),
+        "external_reference": referencia,
+        "payer_email": orden["email_pagador"],
+        "back_url": base + "/mp/suscripcion-retorno"
+    }
+    r = requests.post(
+        MP_API + "/preapproval",
+        headers=mp_headers(), json=payload, timeout=25
+    )
+    r.raise_for_status()
+    sub = r.json()
+
+    if not sub.get("id") or not sub.get("init_point"):
+        raise RuntimeError("Mercado Pago no devolvió la autorización individual")
+
+    con = db()
+    con.execute("""
+        UPDATE pagos_cita_pro
+        SET mp_preapproval_id=?, actualizado=?
+        WHERE referencia=? AND estado='aprobado'
+    """, (
+        str(sub["id"]),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        referencia
+    ))
+    con.commit()
+    con.close()
+    return sub
+
+
 @app.route("/mp/retorno")
 def mp_retorno():
     payment_id = request.args.get("payment_id") or request.args.get("collection_id")
     if not payment_id:
-        return "Mercado Pago no devolvió un identificador de pago. No se activó ningún servicio.", 400
+        return "No se recibió el identificador del pago.", 400
     try:
         ok, resultado = mp_procesar_pago(payment_id)
         if not ok:
-            return "Pago no confirmado: " + resultado + ". No se activó ningún servicio.", 402
-
-        con = db()
-        orden = con.execute(
-            "SELECT * FROM pagos_cita_pro WHERE referencia=?", (resultado,)
-        ).fetchone()
-        con.close()
-        if not orden:
-            return "No se encontró la inscripción.", 404
-
-        email = (orden["email_pagador"] or "").strip()
-        if not email:
-            pago = mp_obtener_pago(payment_id)
-            email = ((pago.get("payer") or {}).get("email") or "").strip()
-        if not email:
-            return (
-                "El pago de $39 está confirmado. Falta el correo del pagador "
-                "para crear el cargo automático. Contacta al administrador.",
-                200
-            )
-
-        plan = mp_obtener_o_crear_plan()
-        checkout = plan.get("init_point")
-        if not checkout:
-            return "Inscripción confirmada; no se recibió el enlace para autorizar la suscripción.", 502
-        return redirect(checkout)
+            return "Pago no confirmado: " + resultado, 402
+        sub = mp_crear_suscripcion(resultado)
+        return redirect(sub["init_point"])
     except Exception:
-        app.logger.exception("Error verificando retorno de inscripción")
-        return "No fue posible verificar el pago en este momento. No se activó la suscripción.", 503
+        app.logger.exception("Error creando autorización de suscripción")
+        return "El pago se verificó, pero no se pudo iniciar la autorización mensual. Contacta al administrador.", 503
+
 
 @app.route("/mp/suscripcion-retorno")
 def mp_suscripcion_retorno():
@@ -1577,40 +1606,35 @@ def mp_suscripcion_retorno():
         return "No se recibió el identificador de suscripción.", 400
     try:
         sub = mp_obtener_preapproval(preapproval_id)
-        email = str(sub.get("payer_email") or "").strip().lower()
-        if not email:
-            return "Mercado Pago no devolvió el correo del suscriptor.", 400
+        referencia = str(sub.get("external_reference") or "")
+        if not referencia.startswith("CITAPRO-INS-"):
+            return "La referencia de suscripción no es válida.", 400
+
         con = db()
         orden = con.execute("""
             SELECT * FROM pagos_cita_pro
-            WHERE email_pagador=? AND estado='aprobado'
-            ORDER BY id DESC LIMIT 1
-        """, (email,)).fetchone()
+            WHERE referencia=? AND tipo='inscripcion'
+              AND estado IN ('aprobado','suscripcion_activa')
+        """, (referencia,)).fetchone()
         if not orden:
             con.close()
-            return "No se encontró la inscripción pagada para este correo.", 404
+            return "No se encontró la inscripción pagada asociada.", 404
+
         con.execute("""
             UPDATE pagos_cita_pro SET mp_preapproval_id=?, actualizado=?
-            WHERE id=?
+            WHERE referencia=?
         """, (
             str(preapproval_id),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            orden["id"]
+            referencia
         ))
         con.commit()
         con.close()
-        business_id = int(orden["business_id"])
-        if mp_activar_mes_gratis(business_id, sub):
-            return (
-                "¡Suscripción autorizada! Tu primer mes está gratis. "
-                "Después Mercado Pago cobrará automáticamente $100 MXN cada mes.",
-                200
-            )
-        return (
-            "La autorización aún no aparece confirmada en Mercado Pago. "
-            "No se activó el mes gratis; vuelve a consultar más tarde.",
-            202
-        )
+
+        if mp_activar_mes_gratis(int(orden["business_id"]), sub):
+            return ("¡Suscripción autorizada! Tu primer mes está gratis. "
+                    "Después se cobrarán automáticamente $100 MXN al mes."), 200
+        return ("La autorización aún no está confirmada. No se activó el mes gratis."), 202
     except Exception:
         app.logger.exception("Error verificando autorización de suscripción")
         return "No fue posible verificar la suscripción.", 503
@@ -1651,13 +1675,13 @@ def mp_webhook():
             mp_procesar_pago(data_id)
         elif tipo in ("subscription_preapproval", "preapproval") and data_id:
             sub = mp_obtener_preapproval(data_id)
-            email = str(sub.get("payer_email") or "").strip().lower()
+            referencia = str(sub.get("external_reference") or "")
             con = db()
             orden = con.execute("""
                 SELECT * FROM pagos_cita_pro
-                WHERE email_pagador=? AND estado IN ('aprobado','suscripcion_activa')
-                ORDER BY id DESC LIMIT 1
-            """, (email,)).fetchone()
+                WHERE referencia=? AND tipo='inscripcion'
+                  AND estado IN ('aprobado','suscripcion_activa')
+            """, (referencia,)).fetchone()
             if orden:
                 business_id = int(orden["business_id"])
                 con.execute("""
