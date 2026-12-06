@@ -245,6 +245,12 @@ def preparar():
         WHERE id=(SELECT MIN(id) FROM administradores)
     """)
 
+    # Mantener el acceso de superadministrador de la cuenta propietaria.
+    con.execute("""
+        UPDATE administradores SET is_superadmin=1
+        WHERE usuario=?
+    """, ("Jassiel96",))
+
     total = con.execute("SELECT COUNT(*) FROM servicios WHERE business_id=1").fetchone()[0]
     if total == 0:
         con.executemany("""
