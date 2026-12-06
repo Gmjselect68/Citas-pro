@@ -1,4 +1,4 @@
-from flask import Flask, request, redirect, render_template_string, flash, session, jsonify, url_for
+from flask import Flask, request, redirect, render_template_string, flash, session, jsonify, url_for, send_file
 import sqlite3
 import os
 import secrets
@@ -8,6 +8,10 @@ import re
 import unicodedata
 from functools import wraps
 from datetime import datetime, timedelta
+from io import BytesIO
+from urllib.parse import quote
+import qrcode
+from qrcode.image.svg import SvgPathImage
 
 app = Flask(__name__)
 SECRET_FILE = os.environ.get("CITA_PRO_SECRET_FILE", "cita_pro.secret")
@@ -303,6 +307,13 @@ def crear_pagina_publica(negocio):
         WHERE business_id=? ORDER BY id
     """, (negocio["id"],)).fetchall()
     con.close()
+    base_publica = os.environ.get("CITA_PRO_BASE_URL", "").strip().rstrip("/")
+    if not base_publica:
+        base_publica = request.url_root.rstrip("/")
+    url_qr = base_publica + url_publica(negocio)
+    compartir_qr = "https://wa.me/?text=" + quote(
+        "Reserva tu cita aquí: " + url_qr, safe=""
+    )
 
     return render_template_string("""
     <!DOCTYPE html><html lang="es"><head>
@@ -952,6 +963,14 @@ def dashboard():
     <p><a href="/servicios">Administrar servicios</a></p>
     <p><a href="/configuracion">Configuración y días de trabajo</a></p>
     <p><a href="{{publico}}">Ver página para clientes</a></p>
+    {% if qr_disponible %}
+    <h2>QR para tus clientes</h2>
+    <p>Escanea este código para reservar una cita.</p>
+    <img src="/qr-publico.svg" alt="QR de reservas CITA PRO"
+         style="width:220px;max-width:100%;background:white;padding:10px;border-radius:8px">
+    <p><a href="/qr-publico.svg" download="CITA-PRO-QR.svg">Descargar QR en SVG</a></p>
+    <p><a href="{{compartir_qr}}" target="_blank" rel="noopener">Compartir por WhatsApp</a></p>
+    {% endif %}
     {% if superadmin %}
     <p><a href="/negocios">Administrar otros negocios</a></p>
     <p><a href="/suscripciones">Administrar suscripciones</a></p>
@@ -961,7 +980,41 @@ def dashboard():
     """, estilo=ESTILO, negocio=negocio, total=total,
     confirmadas=confirmadas, canceladas=canceladas,
     ingresos=ingresos, publico=url_publica(negocio),
+    qr_disponible=suscripcion_activa(negocio["id"]),
+    compartir_qr=compartir_qr,
     superadmin=session.get("is_superadmin"))
+
+@app.route("/qr-publico.svg")
+@requiere_login
+def qr_publico_svg():
+    negocio = negocio_actual()
+    if not negocio or not suscripcion_activa(negocio["id"]):
+        return "QR no disponible: suscripción inactiva", 403
+
+    base_publica = os.environ.get("CITA_PRO_BASE_URL", "").strip().rstrip("/")
+    if not base_publica:
+        base_publica = request.url_root.rstrip("/")
+    destino = base_publica + url_publica(negocio)
+
+    codigo = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=4
+    )
+    codigo.add_data(destino)
+    codigo.make(fit=True)
+    imagen = codigo.make_image(image_factory=SvgPathImage)
+
+    salida = BytesIO()
+    imagen.save(salida)
+    salida.seek(0)
+    return send_file(
+        salida,
+        mimetype="image/svg+xml",
+        download_name="CITA-PRO-QR.svg"
+    )
+
 
 @app.route("/configuracion", methods=["GET","POST"])
 @requiere_login
