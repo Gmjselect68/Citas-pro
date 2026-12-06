@@ -2,6 +2,8 @@ from flask import Flask, request, redirect, render_template_string, flash, sessi
 import sqlite3
 import os
 import secrets
+import json
+from pathlib import Path
 import re
 import unicodedata
 from functools import wraps
@@ -28,6 +30,32 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("CITA_PRO_BASE_URL", "").startswith("https://")
 )
+
+
+@app.context_processor
+def inyectar_token_csrf():
+    def csrf_token():
+        token = session.get("_csrf_token")
+        if not token:
+            token = secrets.token_urlsafe(32)
+            session["_csrf_token"] = token
+        return token
+    return {"csrf_token": csrf_token}
+
+
+@app.before_request
+def proteger_solicitudes_post():
+    if request.method == "POST" and request.endpoint != "mp_webhook":
+        token_sesion = session.get("_csrf_token")
+        token_formulario = request.form.get("_csrf_token", "")
+        if (
+            not token_sesion
+            or not token_formulario
+            or not secrets.compare_digest(
+                str(token_sesion), str(token_formulario)
+            )
+        ):
+            return "Solicitud rechazada: token CSRF inválido.", 400
 
 DB = os.environ.get("CITA_PRO_DB_PATH", "citas.db")
 
@@ -67,6 +95,20 @@ def agregar_columna(con, tabla, columna, definicion):
 
 def preparar():
     con = db()
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS borradores_negocio(
+            token TEXT PRIMARY KEY,
+            nombre TEXT NOT NULL,
+            telefono TEXT DEFAULT '',
+            apertura TEXT NOT NULL,
+            cierre TEXT NOT NULL,
+            dias_laborales TEXT NOT NULL,
+            servicios_json TEXT NOT NULL,
+            creado TEXT NOT NULL,
+            actualizado TEXT NOT NULL
+        )
+    """)
 
     con.execute("""
     CREATE TABLE IF NOT EXISTS configuracion(
@@ -167,7 +209,7 @@ def preparar():
         CREATE TABLE IF NOT EXISTS suscripciones(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             business_id INTEGER NOT NULL UNIQUE,
-            plan TEXT NOT NULL DEFAULT 'prueba',
+            plan TEXT NOT NULL DEFAULT 'mensual',
             estado TEXT NOT NULL DEFAULT 'activa',
             fecha_inicio TEXT NOT NULL,
             fecha_fin TEXT NOT NULL,
@@ -281,7 +323,7 @@ def crear_pagina_publica(negocio):
       {% endwith %}
 
       {% if servicios %}
-      <form method="POST" action="{{accion}}">
+      <form method="POST" action="{{accion}}"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <label>Nombre completo</label>
         <input name="cliente" required maxlength="100" placeholder="Tu nombre">
 
@@ -374,6 +416,8 @@ def inicio():
     if not negocio:
         return "Negocio no encontrado", 404
     if not suscripcion_activa(negocio["id"]):
+        if "admin_id" not in session:
+            return redirect("/preparar")
         return "Agenda temporalmente no disponible. Contacta al negocio.", 403
     return crear_pagina_publica(negocio)
 
@@ -582,17 +626,17 @@ def suscripcion_vencida():
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Suscripción CITA PRO</title>{{estilo|safe}}</head>
     <body><header><h1>CITA PRO</h1></header><main><div class="card">
-    <h2>Tu periodo de prueba terminó o tu suscripción no está activa</h2>
-    <p>Inscripción: <b>$50 MXN</b> pago único.</p>
+    <h2>Tu suscripción no está activa</h2>
+    <p>Inscripción: <b>$100 MXN</b> pago único.</p>
     <p>Después de confirmar la inscripción, podrás autorizar un mes gratis.
     Al terminar, se cobrarán automáticamente <b>$100 MXN al mes</b>
     a la tarjeta autorizada. Puedes cancelar la suscripción desde Mercado Pago.</p>
     {% if puede_pagar %}
-    <form method="POST" action="/mp/iniciar-inscripcion">
+    <form method="POST" action="/mp/iniciar-inscripcion"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       <label>Correo electrónico para tu suscripción</label>
       <input type="email" name="email" required placeholder="tucorreo@ejemplo.com">
       <p>Usa el mismo correo cuando Mercado Pago te pida autorizar la mensualidad.</p>
-      <button>Continuar al pago de inscripción ($50)</button>
+      <button>Continuar al pago de inscripción ($100)</button>
     </form>
     {% else %}
     <p><a href="/login">Inicia sesión como propietario</a> para continuar.</p>
@@ -602,191 +646,221 @@ def suscripcion_vencida():
 
 
 
-@app.route("/registro", methods=["GET", "POST"])
-def registro_publico():
+@app.route("/preparar", methods=["GET", "POST"])
+def preparar_negocio_publico():
+    """Permite configurar el negocio y sus servicios antes de crear la cuenta."""
+    token = session.get("borrador_token")
+    con = db()
+    borrador = con.execute(
+        "SELECT * FROM borradores_negocio WHERE token=?", (token,)
+    ).fetchone() if token else None
     mensaje = ""
-    con = None
 
     if request.method == "POST":
         nombre = request.form.get("nombre", "").strip()
         telefono = request.form.get("telefono", "").strip()
-        usuario = request.form.get("usuario", "").strip()
-        password = request.form.get("password", "")
-        email = request.form.get("email", "").strip().lower()
         apertura = request.form.get("apertura", "09:00")
         cierre = request.form.get("cierre", "20:00")
         dias = request.form.getlist("dias_laborales")
-
+        nombres = request.form.getlist("servicio_nombre")
+        duraciones = request.form.getlist("servicio_duracion")
+        precios = request.form.getlist("servicio_precio")
         try:
             desde = datetime.strptime(apertura, "%H:%M")
             hasta = datetime.strptime(cierre, "%H:%M")
             validos = {"0", "1", "2", "3", "4", "5", "6"}
+            if not nombre or not telefono:
+                raise ValueError("Completa el nombre y WhatsApp del negocio.")
+            if desde >= hasta:
+                raise ValueError("La hora de cierre debe ser posterior a la apertura.")
+            if not dias or any(d not in validos for d in dias):
+                raise ValueError("Selecciona al menos un día de atención.")
+            servicios = []
+            for n, d, pr in zip(nombres, duraciones, precios):
+                n = n.strip()
+                if not n and not d and not pr:
+                    continue
+                duracion = int(d)
+                precio = float(pr)
+                if not n or not 5 <= duracion <= 480 or precio < 0:
+                    raise ValueError("Revisa nombre, duración y precio de cada servicio.")
+                servicios.append({"nombre": n[:100], "duracion": duracion, "precio": precio})
+            if not servicios:
+                raise ValueError("Agrega al menos un servicio antes de continuar.")
+            if len(servicios) > 10:
+                raise ValueError("Puedes preparar hasta 10 servicios.")
 
-            if not nombre or not telefono or not usuario:
-                raise ValueError("Completa todos los datos del negocio.")
+            token = token or secrets.token_urlsafe(32)
+            ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            con.execute("""
+                INSERT INTO borradores_negocio
+                (token,nombre,telefono,apertura,cierre,dias_laborales,servicios_json,creado,actualizado)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(token) DO UPDATE SET
+                    nombre=excluded.nombre, telefono=excluded.telefono,
+                    apertura=excluded.apertura, cierre=excluded.cierre,
+                    dias_laborales=excluded.dias_laborales,
+                    servicios_json=excluded.servicios_json,
+                    actualizado=excluded.actualizado
+            """, (token, nombre[:100], telefono[:20], apertura, cierre,
+                  ",".join(sorted(set(dias), key=int)), json.dumps(servicios, ensure_ascii=False),
+                  ahora, ahora))
+            con.commit()
+            session["borrador_token"] = token
+            con.close()
+            return redirect("/registro")
+        except (ValueError, TypeError) as e:
+            mensaje = "No se pudo guardar. " + (str(e) or "Revisa los datos.")
+            con.rollback()
+            borrador = con.execute(
+                "SELECT * FROM borradores_negocio WHERE token=?", (token,)
+            ).fetchone() if token else None
+
+    datos = dict(borrador) if borrador else {}
+    try:
+        servicios_actuales = json.loads(datos.get("servicios_json", "[]"))
+    except (ValueError, TypeError):
+        servicios_actuales = []
+    con.close()
+    filas = servicios_actuales + [{"nombre":"", "duracion":"", "precio":""}
+                                  for _ in range(max(0, 3-len(servicios_actuales)))]
+    return render_template_string("""
+    <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">{{estilo|safe}}
+    <title>Prepara tu negocio - CITA PRO</title></head><body>
+    <header><h1>CITA PRO</h1><p>Prepara tu agenda antes de registrarte</p></header>
+    <main><div class="card"><h2>1. Datos y horario del negocio</h2><p>{{mensaje}}</p>
+    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <label>Nombre del negocio</label><input name="nombre" required maxlength="100" value="{{d.nombre or ''}}">
+      <label>WhatsApp del negocio</label><input name="telefono" required maxlength="20" value="{{d.telefono or ''}}">
+      <label>Hora de apertura</label><input type="time" name="apertura" required value="{{d.apertura or '09:00'}}">
+      <label>Hora de cierre</label><input type="time" name="cierre" required value="{{d.cierre or '20:00'}}">
+      <h3>Días de atención</h3>
+      {% for numero,dia in dias %}<div class="dia"><label>
+        <input type="checkbox" name="dias_laborales" value="{{numero}}" {% if numero in marcados %}checked{% endif %}>{{dia}}
+      </label></div>{% endfor %}
+      <h2>2. Servicios que ofrecerás</h2>
+      <p class="muted">Agrega nombre, duración y precio. Puedes dejar filas vacías.</p>
+      {% for servicio in servicios %}<div class="card">
+        <label>Nombre del servicio</label><input name="servicio_nombre" maxlength="100" value="{{servicio.nombre}}">
+        <label>Duración (minutos)</label><input type="number" name="servicio_duracion" min="5" max="480" value="{{servicio.duracion}}">
+        <label>Precio (MXN)</label><input type="number" name="servicio_precio" min="0" step="0.01" value="{{servicio.precio}}">
+      </div>{% endfor %}
+      <button type="submit">Guardar borrador y continuar al registro</button>
+    </form></div><p class="muted">Tu agenda no será pública ni aceptará citas hasta completar la inscripción y autorizar la suscripción.</p>
+    <p><a href="/login">Ya tengo una cuenta</a></p></main></body></html>
+    """, estilo=ESTILO, mensaje=mensaje, d=datos, servicios=filas,
+    dias=DIAS, marcados=(datos.get("dias_laborales", "").split(",") if datos else []))
+
+
+@app.route("/registro", methods=["GET", "POST"])
+def registro_publico():
+    token = session.get("borrador_token")
+    con = db()
+    borrador = con.execute(
+        "SELECT * FROM borradores_negocio WHERE token=?", (token,)
+    ).fetchone() if token else None
+    con.close()
+    if not borrador:
+        return redirect("/preparar")
+
+    mensaje = ""
+    if request.method == "POST":
+        usuario = request.form.get("usuario", "").strip()
+        password = request.form.get("password", "")
+        email = request.form.get("email", "").strip().lower()
+        con = db()
+        try:
+            if not usuario:
+                raise ValueError("Escribe un nombre de usuario.")
             if len(password) < 8:
                 raise ValueError("La contraseña debe tener al menos 8 caracteres.")
             if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
                 raise ValueError("Escribe un correo electrónico válido.")
-            if desde >= hasta:
-                raise ValueError("Revisa el horario de apertura y cierre.")
-            if not dias or any(d not in validos for d in dias):
-                raise ValueError("Selecciona los días de atención.")
-
-            dias = ",".join(sorted(set(dias), key=int))
-            con = db()
             con.execute("BEGIN IMMEDIATE")
-
-            if con.execute(
-                "SELECT 1 FROM administradores WHERE usuario=?", (usuario,)
-            ).fetchone():
+            if con.execute("SELECT 1 FROM administradores WHERE usuario=?", (usuario,)).fetchone():
                 raise ValueError("Ese nombre de usuario ya está registrado.")
-
-            base = slugificar(nombre)
+            borrador = con.execute(
+                "SELECT * FROM borradores_negocio WHERE token=?", (token,)
+            ).fetchone()
+            if not borrador:
+                raise ValueError("El borrador expiró. Vuelve a preparar tu negocio.")
+            base = slugificar(borrador["nombre"])
             slug = base
             numero = 2
-            while con.execute(
-                "SELECT 1 FROM negocios WHERE slug=?", (slug,)
-            ).fetchone():
+            while con.execute("SELECT 1 FROM negocios WHERE slug=?", (slug,)).fetchone():
                 slug = base + "-" + str(numero)
                 numero += 1
-
             from werkzeug.security import generate_password_hash
-
             cur = con.execute("""
-                INSERT INTO negocios
-                (nombre, telefono, apertura, cierre, dias_laborales, slug)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (nombre[:100], telefono[:20], apertura, cierre, dias, slug))
-
-            nuevo_id = cur.lastrowid
-            cur_admin = con.execute("""
-                INSERT INTO administradores
-                (usuario, password_hash, business_id, is_superadmin)
-                VALUES (?, ?, ?, 0)
-            """, (usuario, generate_password_hash(password), nuevo_id))
-
+                INSERT INTO negocios(nombre,telefono,apertura,cierre,dias_laborales,slug)
+                VALUES(?,?,?,?,?,?)
+            """, (borrador["nombre"], borrador["telefono"], borrador["apertura"],
+                  borrador["cierre"], borrador["dias_laborales"], slug))
+            business_id = cur.lastrowid
+            admin_cur = con.execute("""
+                INSERT INTO administradores(usuario,password_hash,business_id,is_superadmin)
+                VALUES(?,?,?,0)
+            """, (usuario, generate_password_hash(password), business_id))
+            servicios = json.loads(borrador["servicios_json"])
+            for servicio in servicios:
+                con.execute("""
+                    INSERT INTO servicios(nombre,duracion,precio,business_id)
+                    VALUES(?,?,?,?)
+                """, (servicio["nombre"], int(servicio["duracion"]),
+                      float(servicio["precio"]), business_id))
             ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             con.execute("""
-                INSERT INTO suscripciones
-                (business_id, plan, estado, fecha_inicio, fecha_fin)
-                VALUES (?, 'mensual', 'pendiente', ?, ?)
-            """, (nuevo_id, ahora, ahora))
-
+                INSERT INTO suscripciones(business_id,plan,estado,fecha_inicio,fecha_fin)
+                VALUES(?, 'mensual', 'pendiente', ?, ?)
+            """, (business_id, ahora, ahora))
+            con.execute("DELETE FROM borradores_negocio WHERE token=?", (token,))
             con.commit()
-            admin_id = cur_admin.lastrowid
+            admin_id = admin_cur.lastrowid
             con.close()
-            con = None
-
             session.clear()
             session["admin_id"] = admin_id
-            session["business_id"] = nuevo_id
+            session["business_id"] = business_id
             session["is_superadmin"] = False
-
             return render_template_string("""
-            <!DOCTYPE html>
-            <html lang="es">
-            <head>
-              <meta charset="UTF-8">
-              <meta name="viewport" content="width=device-width,initial-scale=1">
-              {{ estilo|safe }}
-            </head>
-            <body>
-              <header><h1>CITA PRO</h1></header>
-              <main><div class="card">
-                <h2>¡Negocio registrado!</h2>
-                <p>Tu cuenta se creó correctamente.</p>
-                <p>Inscripción: <b>$50 MXN</b>, pago único.</p>
-                <p>Después de pagar y autorizar la suscripción tendrás
-                <b>un mes gratis</b>. Al terminar, se cobrarán
-                automáticamente <b>$100 MXN mensuales</b>.</p>
-                <form method="POST" action="/mp/iniciar-inscripcion">
-                  <input type="hidden" name="email" value="{{ email }}">
-                  <button>Continuar al pago de inscripción ($50)</button>
-                </form>
-              </div></main>
-            </body>
-            </html>
+            <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">{{estilo|safe}}</head>
+            <body><header><h1>CITA PRO</h1></header><main><div class="card">
+            <h2>¡Cuenta creada!</h2><p>Tu negocio, horario y servicios quedaron guardados.</p>
+            <p>Inscripción: <b>$100 MXN</b>, pago único.</p>
+            <p>Después de confirmar la inscripción y autorizar la suscripción recurrente tendrás <b>un mes gratis</b>. Después se cobrarán automáticamente <b>$100 MXN al mes</b>.</p>
+            <form method="POST" action="/mp/iniciar-inscripcion"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="email" value="{{email}}"><button>Continuar al pago de inscripción ($100)</button></form>
+            </div></main></body></html>
             """, estilo=ESTILO, email=email)
-
         except ValueError as e:
-            if con is not None:
-                if con.in_transaction:
-                    con.rollback()
-                con.close()
-                con = None
+            if con.in_transaction:
+                con.rollback()
+            con.close()
             mensaje = str(e)
         except sqlite3.IntegrityError:
-            if con is not None:
-                if con.in_transaction:
-                    con.rollback()
-                con.close()
-                con = None
+            if con.in_transaction:
+                con.rollback()
+            con.close()
             mensaje = "El usuario o los datos del negocio ya están registrados."
         except Exception:
-            if con is not None:
-                if con.in_transaction:
-                    con.rollback()
-                con.close()
+            if con.in_transaction:
+                con.rollback()
+            con.close()
             raise
 
     return render_template_string("""
-    <!DOCTYPE html>
-    <html lang="es">
-    <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width,initial-scale=1">
-      {{ estilo|safe }}
-    </head>
-    <body>
-      <header><h1>CITA PRO</h1></header>
-      <main><div class="card">
-        <h2>Registrar mi negocio</h2>
-        <p>{{ mensaje }}</p>
-        <form method="POST">
-          <label>Nombre del negocio</label>
-          <input name="nombre" required maxlength="100">
-
-          <label>WhatsApp del negocio</label>
-          <input name="telefono" required maxlength="20">
-
-          <label>Correo electrónico</label>
-          <input type="email" name="email" required>
-
-          <label>Nombre de usuario para ingresar</label>
-          <input name="usuario" required autocomplete="username">
-
-          <label>Contraseña (mínimo 8 caracteres)</label>
-          <input type="password" name="password" required minlength="8"
-                 autocomplete="new-password">
-
-          <label>Hora de apertura</label>
-          <input type="time" name="apertura" value="09:00" required>
-
-          <label>Hora de cierre</label>
-          <input type="time" name="cierre" value="20:00" required>
-
-          <label>Días de atención</label>
-          {% for numero, dia in dias %}
-            <label style="display:block">
-              <input type="checkbox" name="dias_laborales" value="{{ numero }}"
-                     style="width:auto">
-              {{ dia }}
-            </label>
-          {% endfor %}
-
-          <button type="submit">Guardar negocio y continuar</button>
-        </form>
-        <p><a href="/login">Ya tengo una cuenta</a></p>
-      </div></main>
-    </body>
-    </html>
-    """, estilo=ESTILO, mensaje=mensaje,
-    dias=[
-        ("0", "Lunes"), ("1", "Martes"), ("2", "Miércoles"),
-        ("3", "Jueves"), ("4", "Viernes"), ("5", "Sábado"),
-        ("6", "Domingo")
-    ])
+    <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">{{estilo|safe}}</head>
+    <body><header><h1>CITA PRO</h1></header><main><div class="card">
+    <h2>3. Crear tu cuenta</h2><p>Negocio preparado: <b>{{nombre}}</b></p>
+    <p>Tu configuración y servicios se conservarán al registrarte.</p><p>{{mensaje}}</p>
+    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><label>Correo electrónico</label><input type="email" name="email" required>
+    <label>Nombre de usuario</label><input name="usuario" required autocomplete="username">
+    <label>Contraseña (mínimo 8 caracteres)</label><input type="password" name="password" required minlength="8" autocomplete="new-password">
+    <button type="submit">Crear cuenta y continuar</button></form>
+    <p><a href="/preparar">Volver a editar el negocio</a></p><p><a href="/login">Ya tengo una cuenta</a></p>
+    </div></main></body></html>
+    """, estilo=ESTILO, mensaje=mensaje, nombre=borrador["nombre"])
 
 
 
@@ -820,12 +894,12 @@ def login():
     {{estilo|safe}}</head><body><header><h1>CITA PRO</h1></header>
     <main><div class="card"><h2>Acceso del propietario</h2>
     <p>{{mensaje}}</p>
-    <form method="POST">
+    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <label>Usuario</label><input name="usuario" required autocomplete="username">
     <label>Contraseña</label><input type="password" name="password" required autocomplete="current-password">
     <button>Iniciar sesión</button>
     </form>
-    <p><a href="/registro"><button type="button">Registrarme</button></a></p>
+    <p><a href="/preparar">Preparar mi negocio y registrarme</a></p>
     </div></main></body></html>
     """, estilo=ESTILO, mensaje=mensaje)
 
@@ -882,7 +956,7 @@ def dashboard():
     <p><a href="/negocios">Administrar otros negocios</a></p>
     <p><a href="/suscripciones">Administrar suscripciones</a></p>
     {% endif %}
-    <form method="POST" action="/logout"><button>Cerrar sesión</button></form>
+    <form method="POST" action="/logout"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><button>Cerrar sesión</button></form>
     </div></main></body></html>
     """, estilo=ESTILO, negocio=negocio, total=total,
     confirmadas=confirmadas, canceladas=canceladas,
@@ -943,7 +1017,7 @@ def configuracion():
     {{estilo|safe}}</head><body><header><h1>Configuración del negocio</h1></header>
     <main><div class="card"><h2>Datos del establecimiento</h2>
     <p>{{mensaje}}</p>
-    <form method="POST">
+    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <label>Nombre del negocio</label>
     <input name="nombre" value="{{n.nombre}}" required maxlength="100">
     <label>WhatsApp</label>
@@ -988,7 +1062,7 @@ def admin():
     {{c.inicio[8:10]}}/{{c.inicio[5:7]}}/{{c.inicio[0:4]}} — {{c.inicio[11:16]}}<br>
     WhatsApp: {{c.telefono}}<br>Estado: {{c.estado}}
     {% if c.estado == 'Confirmada' %}
-    <form method="POST" action="/cancelar/{{c.id}}">
+    <form method="POST" action="/cancelar/{{c.id}}"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <button style="background:#b91c1c">Cancelar cita</button>
     </form>{% endif %}
     </div>
@@ -1029,7 +1103,7 @@ def administrar_servicios():
     <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     {{estilo|safe}}</head><body><header><h1>Servicios del negocio</h1></header>
     <main><div class="card"><h2>Agregar servicio</h2><p>{{mensaje}}</p>
-    <form method="POST">
+    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <label>Nombre</label><input name="nombre" required maxlength="100">
     <label>Duración en minutos</label>
     <input type="number" name="duracion" min="5" max="480" required>
@@ -1040,7 +1114,7 @@ def administrar_servicios():
     {% for s in servicios %}
     <p><b>{{s.nombre}}</b><br>{{s.duracion}} minutos — ${{"%.2f"|format(s.precio)}}</p>
     <a href="/servicio/{{s.id}}/editar">Editar</a>
-    <form method="POST" action="/servicio/{{s.id}}/eliminar">
+    <form method="POST" action="/servicio/{{s.id}}/eliminar"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <button style="background:#b91c1c">Eliminar servicio</button></form>
     {% else %}<p>No hay servicios registrados.</p>{% endfor %}
     </div><a href="/dashboard">Volver al panel</a></main></body></html>
@@ -1082,7 +1156,7 @@ def editar_servicio(sid):
     <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     {{estilo|safe}}</head><body><header><h1>Editar servicio</h1></header>
     <main><div class="card"><p>{{mensaje}}</p>
-    <form method="POST">
+    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <label>Nombre</label><input name="nombre" value="{{s.nombre}}" required>
     <label>Duración</label><input type="number" name="duracion" min="5" max="480" value="{{s.duracion}}" required>
     <label>Precio</label><input type="number" name="precio" min="0" step="0.01" value="{{s.precio}}" required>
@@ -1200,7 +1274,7 @@ def negocios():
     <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     {{estilo|safe}}</head><body><header><h1>Administrar negocios</h1></header>
     <main><div class="card"><h2>Registrar un negocio</h2><p>{{mensaje}}</p>
-    <form method="POST">
+    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
     <label>Nombre del negocio</label><input name="nombre" required>
     <label>WhatsApp</label><input name="telefono">
     <label>Usuario del propietario</label><input name="usuario" required>
@@ -1350,7 +1424,7 @@ def panel_suscripciones():
                 <p>Vencimiento: {{n.fecha_fin or '—'}}</p>
                 <p><a href="/b/{{n.slug}}">Ver página pública</a></p>
 
-                <form method="POST">
+                <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <input type="hidden" name="business_id"
                            value="{{n.id}}">
                     <label>Plan para renovar</label>
@@ -1387,7 +1461,7 @@ def panel_suscripciones():
 
 # CITA PRO | MERCADO PAGO
 # Requiere: requests, mercadopago_secrets.json y URL pública HTTPS
-# No modifica ni reinicia los 7 días de prueba existentes.
+# No existe prueba de 7 días. El mes gratuito inicia solo al autorizar la suscripción.
 # ============================================================
 import json
 import uuid
@@ -1497,7 +1571,28 @@ def mp_obtener_o_crear_plan():
     ).fetchone()
     con.close()
     if plan:
-        return {"id": plan["mp_plan_id"], "init_point": plan["init_point"]}
+        try:
+            verificado = requests.get(
+                MP_API + "/preapproval_plan/" + str(plan["mp_plan_id"]),
+                headers=mp_headers(), timeout=25
+            )
+            verificado.raise_for_status()
+            remoto = verificado.json()
+            recurring = remoto.get("auto_recurring") or {}
+            trial = recurring.get("free_trial") or {}
+            correcto = (
+                round(float(recurring.get("transaction_amount", 0)), 2) == 100.00
+                and recurring.get("currency_id") == "MXN"
+                and int(recurring.get("frequency", 0)) == 1
+                and recurring.get("frequency_type") == "months"
+                and int(trial.get("frequency", 0)) == 1
+                and trial.get("frequency_type") == "months"
+                and remoto.get("status") not in ("cancelled", "canceled")
+            )
+            if correcto:
+                return {"id": plan["mp_plan_id"], "init_point": plan["init_point"]}
+        except Exception:
+            app.logger.warning("No se pudo validar el plan guardado; se creará uno nuevo.")
 
     base = mp_base_url()
     payload = {
@@ -1514,9 +1609,11 @@ def mp_obtener_o_crear_plan():
         },
         "back_url": base + "/mp/suscripcion-retorno"
     }
+    headers = mp_headers()
+    headers["X-Idempotency-Key"] = "citapro-plan-mensual-100-v1"
     r = requests.post(
         MP_API + "/preapproval_plan",
-        headers=mp_headers(), json=payload, timeout=25
+        headers=headers, json=payload, timeout=25
     )
     r.raise_for_status()
     datos = r.json()
@@ -1536,49 +1633,86 @@ def mp_obtener_o_crear_plan():
 
 
 def mp_activar_mes_gratis(business_id, preapproval):
-    """Activa 30 días solo después de que MP reporte la suscripción autorizada."""
-    if preapproval.get("status") != "authorized":
+    """Activa un único mes gratis solo con inscripción pagada y preapproval vinculado."""
+    if not isinstance(preapproval, dict) or preapproval.get("status") != "authorized":
         return False
+    preapproval_id = str(preapproval.get("id") or "")
+    referencia = str(preapproval.get("external_reference") or "")
+    recurring = preapproval.get("auto_recurring") or {}
+    try:
+        monto_recurrente = float(recurring.get("transaction_amount", 0))
+    except (TypeError, ValueError):
+        return False
+    if (not preapproval_id or not referencia.startswith("CITAPRO-INS-")
+            or round(monto_recurrente, 2) != 100.00
+            or recurring.get("currency_id") != "MXN"):
+        return False
+    try:
+        referencia_business_id = int(referencia.split("-")[2])
+    except (ValueError, IndexError):
+        return False
+    if referencia_business_id != int(business_id):
+        return False
+
     con = db()
-    existente = con.execute("""
-        SELECT id,estado FROM pagos_cita_pro
-        WHERE mp_preapproval_id=? LIMIT 1
-    """, (str(preapproval.get("id") or ""),)).fetchone()
-    if existente and existente["estado"] == "suscripcion_activa":
-        con.close()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        orden = con.execute("""
+            SELECT * FROM pagos_cita_pro
+            WHERE referencia=? AND business_id=? AND tipo='inscripcion'
+              AND estado IN ('aprobado','suscripcion_creando','suscripcion_activa')
+        """, (referencia, business_id)).fetchone()
+        if (not orden or not orden["mp_payment_id"]
+                or round(float(orden["monto"]), 2) != 100.00
+                or orden["moneda"] != "MXN"):
+            con.rollback()
+            return False
+        if orden["mp_preapproval_id"] and str(orden["mp_preapproval_id"]) != preapproval_id:
+            con.rollback()
+            return False
+        if orden["estado"] == "suscripcion_activa":
+            con.commit()
+            return True
+        ahora = datetime.now()
+        fin = ahora + timedelta(days=30)
+        actualizada = con.execute("""
+            UPDATE suscripciones
+            SET plan='mensual', estado='activa', fecha_inicio=?, fecha_fin=?
+            WHERE business_id=?
+        """, (ahora.strftime("%Y-%m-%d %H:%M:%S"),
+              fin.strftime("%Y-%m-%d %H:%M:%S"), business_id))
+        if actualizada.rowcount != 1:
+            con.rollback()
+            return False
+        pago_actualizado = con.execute("""
+            UPDATE pagos_cita_pro
+            SET estado='suscripcion_activa', mp_preapproval_id=?, actualizado=?
+            WHERE id=? AND estado IN ('aprobado','suscripcion_creando')
+              AND (mp_preapproval_id IS NULL OR mp_preapproval_id=?)
+        """, (
+            preapproval_id,
+            ahora.strftime("%Y-%m-%d %H:%M:%S"),
+            orden["id"],
+            preapproval_id
+        ))
+        if pago_actualizado.rowcount != 1:
+            con.rollback()
+            return False
+        con.execute("""
+            INSERT INTO historial_suscripciones
+            (business_id,evento,plan,detalle,fecha)
+            VALUES(?,?,?,?,?)
+        """, (business_id, "mes_gratis_mp", "mensual",
+              "Mes gratuito iniciado tras autorización de suscripción Mercado Pago",
+              ahora.strftime("%Y-%m-%d %H:%M:%S")))
+        con.commit()
         return True
-    ahora = datetime.now()
-    fin = ahora + timedelta(days=30)
-    con.execute("""
-        UPDATE suscripciones
-        SET plan='mensual', estado='activa',
-            fecha_inicio=?, fecha_fin=?
-        WHERE business_id=?
-    """, (
-        ahora.strftime("%Y-%m-%d %H:%M:%S"),
-        fin.strftime("%Y-%m-%d %H:%M:%S"),
-        business_id
-    ))
-    con.execute("""
-        UPDATE pagos_cita_pro
-        SET estado='suscripcion_activa', actualizado=?
-        WHERE mp_preapproval_id=?
-    """, (
-        ahora.strftime("%Y-%m-%d %H:%M:%S"),
-        str(preapproval.get("id") or "")
-    ))
-    con.execute("""
-        INSERT INTO historial_suscripciones
-        (business_id,evento,plan,detalle,fecha)
-        VALUES(?,?,?,?,?)
-    """, (
-        business_id, "mes_gratis_mp", "mensual",
-        "Mes gratuito iniciado tras autorización de suscripción Mercado Pago",
-        ahora.strftime("%Y-%m-%d %H:%M:%S")
-    ))
-    con.commit()
-    con.close()
-    return True
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
 
 def mp_procesar_pago(payment_id):
     """Verifica el pago consultándolo directamente en Mercado Pago."""
@@ -1595,7 +1729,7 @@ def mp_procesar_pago(payment_id):
     except (TypeError, ValueError):
         return False, "Monto inválido"
 
-    if round(monto, 2) != 50.00 or pago.get("currency_id") != "MXN":
+    if round(monto, 2) != 100.00 or pago.get("currency_id") != "MXN":
         return False, "El monto o la moneda no coinciden"
 
     con = db()
@@ -1607,15 +1741,29 @@ def mp_procesar_pago(payment_id):
     if not orden:
         con.close()
         return False, "No existe una orden local para este pago"
-
-    if int(pago.get("external_reference_business_id", orden["business_id"])) != int(orden["business_id"]):
+    try:
+        business_ref = int(referencia.split("-")[2])
+    except (ValueError, IndexError):
+        con.close()
+        return False, "Referencia de negocio inválida"
+    if business_ref != int(orden["business_id"]):
+        con.close()
+        return False, "El negocio no coincide con la referencia"
+    if str(pago.get("external_reference_business_id") or orden["business_id"]) != str(orden["business_id"]):
         con.close()
         return False, "El negocio no coincide"
+    usado = con.execute("""
+        SELECT referencia FROM pagos_cita_pro
+        WHERE mp_payment_id=? AND referencia<>?
+    """, (str(pago.get("id")), referencia)).fetchone()
+    if usado:
+        con.close()
+        return False, "El pago ya está vinculado a otra orden"
 
     con.execute("""
         UPDATE pagos_cita_pro
-        SET estado='aprobado', mp_payment_id=?, email_pagador=?,
-            actualizado=?
+        SET estado=CASE WHEN estado IN ('suscripcion_activa','suscripcion_creando') THEN estado ELSE 'aprobado' END,
+            mp_payment_id=?, email_pagador=?, actualizado=?
         WHERE referencia=?
     """, (
         str(pago.get("id")),
@@ -1646,7 +1794,7 @@ def mp_iniciar_inscripcion():
         con.execute("""
             INSERT INTO pagos_cita_pro
             (referencia,business_id,tipo,monto,moneda,estado,email_pagador,creado,actualizado)
-            VALUES(?,?,'inscripcion',50,'MXN','pendiente',?,?,?)
+            VALUES(?,?,'inscripcion',100,'MXN','pendiente',?,?,?)
         """, (referencia, business_id, email, ahora, ahora))
         con.commit()
         con.close()
@@ -1657,7 +1805,7 @@ def mp_iniciar_inscripcion():
                 "description": "Pago único de inscripción",
                 "quantity": 1,
                 "currency_id": "MXN",
-                "unit_price": 50
+                "unit_price": 100
             }],
             "external_reference": referencia,
             "payer": {"email": email},
@@ -1669,6 +1817,7 @@ def mp_iniciar_inscripcion():
             },
             "auto_return": "approved"
         }
+        token_headers["X-Idempotency-Key"] = "citapro-inscripcion-" + referencia
         r = requests.post(
             MP_API + "/checkout/preferences",
             headers=token_headers, json=payload, timeout=25
@@ -1694,53 +1843,97 @@ def mp_iniciar_inscripcion():
 
 
 def mp_crear_suscripcion(referencia):
-    """Crea una suscripción individual vinculada a una inscripción pagada."""
+    """Crea una suscripción individual; reserva la orden para evitar duplicados concurrentes."""
     con = db()
-    orden = con.execute("""
-        SELECT * FROM pagos_cita_pro
-        WHERE referencia=? AND tipo='inscripcion' AND estado='aprobado'
-    """, (referencia,)).fetchone()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        orden = con.execute("""
+            SELECT * FROM pagos_cita_pro
+            WHERE referencia=? AND tipo='inscripcion'
+              AND estado IN ('aprobado','suscripcion_creando','suscripcion_activa')
+        """, (referencia,)).fetchone()
+        if not orden:
+            raise RuntimeError("No existe una inscripción aprobada para esta referencia")
+        if orden["mp_preapproval_id"]:
+            preapproval_id = str(orden["mp_preapproval_id"])
+            con.commit()
+            con.close()
+            existente = mp_obtener_preapproval(preapproval_id)
+            if existente.get("init_point"):
+                return existente
+            raise RuntimeError("La autorización existente no devolvió un enlace válido")
+        if orden["estado"] == "suscripcion_creando":
+            raise RuntimeError("La autorización ya se está creando. No se generará otra para evitar duplicados.")
+        reserva = con.execute("""
+            UPDATE pagos_cita_pro SET estado='suscripcion_creando', actualizado=?
+            WHERE id=? AND estado='aprobado' AND mp_preapproval_id IS NULL
+        """, (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), orden["id"]))
+        if reserva.rowcount != 1:
+            raise RuntimeError("No se pudo reservar la orden para crear la autorización")
+        con.commit()
+    except Exception:
+        if con.in_transaction:
+            con.rollback()
+        con.close()
+        raise
     con.close()
 
-    if not orden:
-        raise RuntimeError("No existe una inscripción aprobada para esta referencia")
+    solicitud_enviada = False
 
-    if orden["mp_preapproval_id"]:
-        existente = mp_obtener_preapproval(orden["mp_preapproval_id"])
-        if existente.get("init_point"):
-            return existente
+    try:
+        plan = mp_obtener_o_crear_plan()
+        base = mp_base_url()
+        payload = {
+            "preapproval_plan_id": str(plan["id"]),
+            "external_reference": referencia,
+            "payer_email": orden["email_pagador"],
+            "back_url": base + "/mp/suscripcion-retorno"
+        }
+        headers = mp_headers()
+        headers["X-Idempotency-Key"] = "citapro-preapproval-" + referencia
+        solicitud_enviada = True
+        r = requests.post(
+            MP_API + "/preapproval", headers=headers,
+            json=payload, timeout=25
+        )
+        r.raise_for_status()
+        sub = r.json()
+        if not sub.get("id") or not sub.get("init_point"):
+            raise RuntimeError("Mercado Pago no devolvió la autorización individual")
+        con = db()
+        try:
+            vinculacion = con.execute("""
+                UPDATE pagos_cita_pro
+                SET mp_preapproval_id=?, actualizado=?
+                WHERE referencia=? AND estado='suscripcion_creando'
+                  AND mp_preapproval_id IS NULL
+            """, (str(sub["id"]), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), referencia))
+            if vinculacion.rowcount != 1:
+                con.rollback()
+                raise RuntimeError("No se pudo guardar el identificador de la autorización")
+            con.commit()
+        finally:
+            con.close()
+        return sub
+    except Exception:
+        if not solicitud_enviada:
+            con = db()
+            try:
+                con.execute("""
+                    UPDATE pagos_cita_pro SET estado='aprobado', actualizado=?
+                    WHERE referencia=? AND estado='suscripcion_creando'
+                      AND mp_preapproval_id IS NULL
+                """, (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), referencia))
+                con.commit()
+            finally:
+                con.close()
+        else:
+            app.logger.exception(
+                "Solicitud enviada o posiblemente enviada a Mercado Pago. "
+                "Se conserva suscripcion_creando para evitar duplicados."
+            )
+        raise
 
-    plan = mp_obtener_o_crear_plan()
-    base = mp_base_url()
-    payload = {
-        "preapproval_plan_id": str(plan["id"]),
-        "external_reference": referencia,
-        "payer_email": orden["email_pagador"],
-        "back_url": base + "/mp/suscripcion-retorno"
-    }
-    r = requests.post(
-        MP_API + "/preapproval",
-        headers=mp_headers(), json=payload, timeout=25
-    )
-    r.raise_for_status()
-    sub = r.json()
-
-    if not sub.get("id") or not sub.get("init_point"):
-        raise RuntimeError("Mercado Pago no devolvió la autorización individual")
-
-    con = db()
-    con.execute("""
-        UPDATE pagos_cita_pro
-        SET mp_preapproval_id=?, actualizado=?
-        WHERE referencia=? AND estado='aprobado'
-    """, (
-        str(sub["id"]),
-        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        referencia
-    ))
-    con.commit()
-    con.close()
-    return sub
 
 
 @app.route("/mp/retorno")
@@ -1766,6 +1959,8 @@ def mp_suscripcion_retorno():
         return "No se recibió el identificador de suscripción.", 400
     try:
         sub = mp_obtener_preapproval(preapproval_id)
+        if str(sub.get("id") or "") != str(preapproval_id):
+            return "El identificador de autorización no coincide con Mercado Pago.", 409
         referencia = str(sub.get("external_reference") or "")
         if not referencia.startswith("CITAPRO-INS-"):
             return "La referencia de suscripción no es válida.", 400
@@ -1774,20 +1969,25 @@ def mp_suscripcion_retorno():
         orden = con.execute("""
             SELECT * FROM pagos_cita_pro
             WHERE referencia=? AND tipo='inscripcion'
-              AND estado IN ('aprobado','suscripcion_activa')
+              AND estado IN ('aprobado','suscripcion_creando','suscripcion_activa')
         """, (referencia,)).fetchone()
         if not orden:
             con.close()
             return "No se encontró la inscripción pagada asociada.", 404
 
-        con.execute("""
+        vinculacion = con.execute("""
             UPDATE pagos_cita_pro SET mp_preapproval_id=?, actualizado=?
-            WHERE referencia=?
+            WHERE referencia=? AND tipo='inscripcion'
+              AND estado IN ('aprobado','suscripcion_creando','suscripcion_activa')
+              AND (mp_preapproval_id IS NULL OR mp_preapproval_id=?)
         """, (
             str(preapproval_id),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            referencia
+            referencia, str(preapproval_id)
         ))
+        if vinculacion.rowcount != 1:
+            con.close()
+            return "Esta inscripción ya está vinculada a otra autorización.", 409
         con.commit()
         con.close()
 
@@ -1807,50 +2007,58 @@ def mp_webhook():
     Configura MP_WEBHOOK_SECRET para validar firma antes de producción.
     """
     secret = os.environ.get("MP_WEBHOOK_SECRET", "").strip()
-    if secret:
-        # Validación HMAC SHA-256 de la firma documentada por Mercado Pago.
-        firma = request.headers.get("x-signature", "")
-        request_id = request.headers.get("x-request-id", "")
-        data_id = request.args.get("data.id") or request.args.get("id") or ""
-        campos = {}
-        for parte in firma.split(","):
-            if "=" in parte:
-                k, v = parte.strip().split("=", 1)
-                campos[k] = v
-        ts, v1 = campos.get("ts"), campos.get("v1")
-        if not (ts and v1 and request_id and data_id):
-            return "Firma incompleta", 401
-        manifiesto = f"id:{data_id};request-id:{request_id};ts:{ts};"
-        esperado = hmac.new(
-            secret.encode(), manifiesto.encode(), hashlib.sha256
-        ).hexdigest()
-        if not hmac.compare_digest(esperado, v1):
-            return "Firma inválida", 401
+    if not secret:
+        app.logger.error("Webhook rechazado: falta MP_WEBHOOK_SECRET")
+        return "Webhook no configurado", 503
+    # Validación HMAC SHA-256 obligatoria según la documentación oficial de Mercado Pago.
+    firma = request.headers.get("x-signature", "")
+    request_id = request.headers.get("x-request-id", "")
+    data_id_firma = request.args.get("data.id") or ""
+    campos = {}
+    for parte in firma.split(","):
+        if "=" in parte:
+            k, v = parte.strip().split("=", 1)
+            campos[k] = v
+    ts, v1 = campos.get("ts"), campos.get("v1")
+    if not (ts and v1 and request_id and data_id_firma):
+        return "Firma incompleta", 401
+    manifiesto = f"id:{data_id_firma};request-id:{request_id};ts:{ts};"
+    esperado = hmac.new(secret.encode(), manifiesto.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(esperado, v1):
+        return "Firma inválida", 401
 
     datos = request.get_json(silent=True) or {}
     tipo = datos.get("type") or request.args.get("type")
     data_id = (datos.get("data") or {}).get("id") or request.args.get("data.id")
+    if str(data_id or "") != str(data_id_firma):
+        return "Identificador de evento no coincide con la firma", 401
     try:
         if tipo == "payment" and data_id:
             mp_procesar_pago(data_id)
         elif tipo in ("subscription_preapproval", "preapproval") and data_id:
             sub = mp_obtener_preapproval(data_id)
+            if str(sub.get("id") or "") != str(data_id):
+                return "El identificador de autorización no coincide con Mercado Pago", 409
             referencia = str(sub.get("external_reference") or "")
             con = db()
             orden = con.execute("""
                 SELECT * FROM pagos_cita_pro
                 WHERE referencia=? AND tipo='inscripcion'
-                  AND estado IN ('aprobado','suscripcion_activa')
+                  AND estado IN ('aprobado','suscripcion_creando','suscripcion_activa')
             """, (referencia,)).fetchone()
             if orden:
                 business_id = int(orden["business_id"])
-                con.execute("""
+                vinculacion = con.execute("""
                     UPDATE pagos_cita_pro SET mp_preapproval_id=?, actualizado=?
                     WHERE id=?
+                      AND (mp_preapproval_id IS NULL OR mp_preapproval_id=?)
                 """, (
                     str(data_id), datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    orden["id"]
+                    orden["id"], str(data_id)
                 ))
+                if vinculacion.rowcount != 1:
+                    con.close()
+                    return "La inscripción ya está vinculada a otra autorización", 409
                 con.commit()
                 con.close()
                 if sub.get("status") == "authorized":
@@ -1874,59 +2082,107 @@ def mp_webhook():
             factura = r.json()
             preapproval_id = str(factura.get("preapproval_id") or "")
             pago_factura = factura.get("payment") or {}
-            con = db()
-            orden = con.execute("""
-                SELECT business_id FROM pagos_cita_pro
-                WHERE mp_preapproval_id=? LIMIT 1
-            """, (preapproval_id,)).fetchone()
+
             try:
                 monto_recurrente = float(factura.get("transaction_amount", 0))
             except (TypeError, ValueError):
                 monto_recurrente = 0
-            if (orden
-                    and str(pago_factura.get("status")) == "approved"
-                    and round(monto_recurrente, 2) == 100.00
-                    and factura.get("currency_id") == "MXN"):
-                ya = con.execute("""
-                    SELECT 1 FROM cita_pro_mp_eventos WHERE mp_event_id=?
-                """, (str(data_id),)).fetchone()
-                if not ya:
-                    business_id = int(orden["business_id"])
-                    ahora = datetime.now()
-                    fila = con.execute("""
-                        SELECT fecha_fin FROM suscripciones WHERE business_id=?
-                    """, (business_id,)).fetchone()
-                    try:
-                        fecha_fin = datetime.fromisoformat(fila["fecha_fin"])
-                    except Exception:
-                        fecha_fin = ahora
-                    inicio_extension = fecha_fin if fecha_fin > ahora else ahora
-                    nuevo_fin = inicio_extension + timedelta(days=30)
-                    con.execute("""
-                        UPDATE suscripciones SET plan='mensual',estado='activa',
-                        fecha_fin=? WHERE business_id=?
-                    """, (
-                        nuevo_fin.strftime("%Y-%m-%d %H:%M:%S"), business_id
-                    ))
-                    con.execute("""
-                        INSERT INTO cita_pro_mp_eventos
-                        (mp_event_id,business_id,tipo,estado,creado)
-                        VALUES(?,?,?,'aprobado',?)
-                    """, (
-                        str(data_id), business_id, "mensualidad",
-                        ahora.strftime("%Y-%m-%d %H:%M:%S")
-                    ))
-                    con.execute("""
-                        INSERT INTO historial_suscripciones
-                        (business_id,evento,plan,detalle,fecha)
-                        VALUES(?,?,?,?,?)
-                    """, (
-                        business_id, "mensualidad_mp", "mensual",
-                        "Mensualidad de $100 MXN confirmada por Mercado Pago",
-                        ahora.strftime("%Y-%m-%d %H:%M:%S")
-                    ))
-                    con.commit()
-            con.close()
+
+            if (
+                str(pago_factura.get("status")) == "approved"
+                and round(monto_recurrente, 2) == 100.00
+                and factura.get("currency_id") == "MXN"
+                and preapproval_id
+            ):
+                con = db()
+                try:
+                    con.execute("BEGIN IMMEDIATE")
+
+                    orden = con.execute("""
+                        SELECT business_id FROM pagos_cita_pro
+                        WHERE mp_preapproval_id=? LIMIT 1
+                    """, (preapproval_id,)).fetchone()
+
+                    if not orden:
+                        con.rollback()
+                    else:
+                        evento_id = str(data_id)
+                        ya = con.execute("""
+                            SELECT 1 FROM cita_pro_mp_eventos
+                            WHERE mp_event_id=?
+                        """, (evento_id,)).fetchone()
+
+                        if ya:
+                            con.commit()
+                        else:
+                            business_id = int(orden["business_id"])
+                            ahora = datetime.now()
+
+                            fila = con.execute("""
+                                SELECT fecha_fin FROM suscripciones
+                                WHERE business_id=?
+                            """, (business_id,)).fetchone()
+
+                            if not fila or not fila["fecha_fin"]:
+                                raise RuntimeError(
+                                    "No existe una suscripción vigente para "
+                                    "el negocio del cobro mensual."
+                                )
+
+                            try:
+                                fecha_fin = datetime.fromisoformat(
+                                    fila["fecha_fin"]
+                                )
+                            except (TypeError, ValueError):
+                                fecha_fin = ahora
+
+                            inicio_extension = (
+                                fecha_fin if fecha_fin > ahora else ahora
+                            )
+                            nuevo_fin = inicio_extension + timedelta(days=30)
+
+                            actualizacion = con.execute("""
+                                UPDATE suscripciones
+                                SET plan='mensual', estado='activa',
+                                    fecha_fin=?
+                                WHERE business_id=?
+                            """, (
+                                nuevo_fin.strftime("%Y-%m-%d %H:%M:%S"),
+                                business_id
+                            ))
+
+                            if actualizacion.rowcount != 1:
+                                raise RuntimeError(
+                                    "No se pudo actualizar la suscripción "
+                                    "del cobro mensual."
+                                )
+
+                            con.execute("""
+                                INSERT INTO cita_pro_mp_eventos
+                                (mp_event_id,business_id,tipo,estado,creado)
+                                VALUES(?,?,?,'aprobado',?)
+                            """, (
+                                evento_id, business_id, "mensualidad",
+                                ahora.strftime("%Y-%m-%d %H:%M:%S")
+                            ))
+
+                            con.execute("""
+                                INSERT INTO historial_suscripciones
+                                (business_id,evento,plan,detalle,fecha)
+                                VALUES(?,?,?,?,?)
+                            """, (
+                                business_id, "mensualidad_mp", "mensual",
+                                "Mensualidad de $100 MXN confirmada por Mercado Pago",
+                                ahora.strftime("%Y-%m-%d %H:%M:%S")
+                            ))
+
+                            con.commit()
+
+                except Exception:
+                    con.rollback()
+                    raise
+                finally:
+                    con.close()
         return jsonify({"recibido": True}), 200
     except Exception:
         app.logger.exception("Error procesando Webhook Mercado Pago")
