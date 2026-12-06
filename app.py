@@ -66,21 +66,68 @@ DB = os.environ.get("CITA_PRO_DB_PATH", "citas.db")
 ESTILO = """
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#101827;color:#f1f5f9;font-family:Arial,sans-serif}
-header{background:#17243a;padding:22px}
-header h1{color:#38bdf8;margin:0}
+body{
+ margin:0;
+ background:#202B3B;
+ color:#EDF2F7;
+ font-family:Arial,sans-serif;
+}
+header{
+ background:#29384B;
+ padding:22px;
+ border-bottom:1px solid #40536A;
+}
+header h1{
+ color:#A9C7E8;
+ margin:0;
+ letter-spacing:1px;
+}
 main{max-width:850px;margin:auto;padding:18px}
-.card{background:#1e293b;padding:19px;border-radius:14px;margin-bottom:16px}
-input,select,button{width:100%;padding:13px;margin:8px 0;border:0;border-radius:8px}
-input,select{background:#334155;color:white}
-button{background:#0284c7;color:white;font-weight:bold;cursor:pointer}
-a{color:#38bdf8}
-small,.muted{color:#94a3b8}
-.cita{border-bottom:1px solid #475569;padding:12px 0}
+.card{
+ background:#2D3C50;
+ padding:19px;
+ border:1px solid #40536A;
+ border-radius:14px;
+ margin-bottom:16px;
+ box-shadow:0 5px 16px rgba(0,0,0,.14);
+}
+input,select,button{
+ width:100%;
+ padding:13px;
+ margin:8px 0;
+ border:1px solid #52677F;
+ border-radius:9px;
+ font-size:15px;
+}
+input,select{
+ background:#26364A;
+ color:#F1F5F9;
+}
+input:focus,select:focus{
+ outline:2px solid #82A9D1;
+ border-color:#82A9D1;
+}
+input::placeholder{color:#A0AEC0}
+button{
+ background:#668DB5;
+ color:#FFFFFF;
+ font-weight:bold;
+ cursor:pointer;
+ transition:background .2s;
+}
+button:hover{background:#7DA5CE}
+a{color:#A9C7E8}
+a:hover{color:#D2E5F8}
+small,.muted{color:#AAB8C8}
+.cita{
+ border-bottom:1px solid #465A70;
+ padding:12px 0;
+}
 .dia{display:flex;align-items:center;gap:10px;margin:8px 0}
 .dia input{width:auto;margin:0}
 .dia label{display:flex;align-items:center;gap:10px}
-h2,h3{color:#e2e8f0}
+h2,h3{color:#D5E4F3}
+label{color:#DCE6F0}
 </style>
 """
 
