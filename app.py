@@ -998,9 +998,10 @@ def dashboard():
     """, (negocio["id"],)).fetchone()[0]
     con.close()
 
-    compartir_qr = "https://wa.me/?text=" + quote(
-        "Reserva tu cita aquí: " + url_publica(negocio)
-    )
+    base_publica = os.environ.get("CITA_PRO_BASE_URL", "").strip().rstrip("/")
+    if not base_publica:
+        base_publica = request.url_root.rstrip("/")
+    enlace_publico = base_publica + url_publica(negocio)
 
     return render_template_string("""
     <!DOCTYPE html><html lang="es"><head>
@@ -1026,7 +1027,97 @@ def dashboard():
     <img src="/qr-publico.svg" alt="QR de reservas CITA PRO"
          style="width:220px;max-width:100%;background:white;padding:10px;border-radius:8px">
     <p><a href="/qr-publico.svg" download="CITA-PRO-QR.svg">Descargar QR en SVG</a></p>
-    <p><a href="{{compartir_qr}}" target="_blank" rel="noopener">Compartir por WhatsApp</a></p>
+    <p><button type="button" onclick="enviarQR()">Enviar QR</button></p>
+    <p><button type="button" onclick="enviarEnlace()">Enviar enlace</button></p>
+    <script>
+    const enlacePublico = {{ enlace_publico|tojson }};
+    const mensajeReserva = "Reserva tu cita aquí: " + enlacePublico;
+
+    async function enviarEnlace() {
+      if (navigator.share) {
+        try {
+          await navigator.share({
+            title: "Reserva tu cita",
+            text: mensajeReserva,
+            url: enlacePublico
+          });
+        } catch (error) {
+          if (error.name !== "AbortError") {
+            alert("No se pudo abrir el menú para compartir.");
+          }
+        }
+      } else {
+        try {
+          await navigator.clipboard.writeText(mensajeReserva);
+          alert("Mensaje y enlace copiados. Ya puedes compartirlos.");
+        } catch (error) {
+          alert("Tu navegador no permite compartir automáticamente. Copia este enlace: " + enlacePublico);
+        }
+      }
+    }
+
+    async function enviarQR() {
+      try {
+        const respuesta = await fetch("/qr-publico.svg", {
+          credentials: "same-origin"
+        });
+        if (!respuesta.ok) throw new Error("No se pudo obtener el QR.");
+
+        const svg = await respuesta.text();
+        const blobSVG = new Blob([svg], {
+          type: "image/svg+xml;charset=utf-8"
+        });
+        const urlSVG = URL.createObjectURL(blobSVG);
+        const imagen = new Image();
+
+        await new Promise((resolve, reject) => {
+          imagen.onload = resolve;
+          imagen.onerror = reject;
+          imagen.src = urlSVG;
+        });
+
+        const canvas = document.createElement("canvas");
+        canvas.width = imagen.naturalWidth;
+        canvas.height = imagen.naturalHeight;
+
+        const contexto = canvas.getContext("2d");
+        contexto.fillStyle = "#ffffff";
+        contexto.fillRect(0, 0, canvas.width, canvas.height);
+        contexto.drawImage(imagen, 0, 0);
+        URL.revokeObjectURL(urlSVG);
+
+        const png = await new Promise(resolve =>
+          canvas.toBlob(resolve, "image/png")
+        );
+        if (!png) throw new Error("No se pudo convertir el QR.");
+
+        const archivo = new File(
+          [png], "CITA-PRO-QR.png", {type: "image/png"}
+        );
+
+        if (navigator.share && navigator.canShare &&
+            navigator.canShare({files: [archivo]})) {
+          await navigator.share({
+            files: [archivo],
+            title: "QR de reservas CITA PRO",
+            text: mensajeReserva
+          });
+        } else {
+          const urlPNG = URL.createObjectURL(png);
+          const descarga = document.createElement("a");
+          descarga.href = urlPNG;
+          descarga.download = "CITA-PRO-QR.png";
+          descarga.click();
+          setTimeout(() => URL.revokeObjectURL(urlPNG), 1000);
+          alert("Tu teléfono no permite compartir imágenes directamente. El QR se descargó para que puedas adjuntarlo.");
+        }
+      } catch (error) {
+        if (error.name !== "AbortError") {
+          alert("No se pudo preparar o compartir el QR. Inténtalo nuevamente.");
+        }
+      }
+    }
+    </script>
     {% endif %}
     {% if superadmin %}
     <p><a href="/negocios">Administrar otros negocios</a></p>
@@ -1038,7 +1129,7 @@ def dashboard():
     confirmadas=confirmadas, canceladas=canceladas,
     ingresos=ingresos, publico=url_publica(negocio),
     qr_disponible=suscripcion_activa(negocio["id"]),
-    compartir_qr=compartir_qr,
+    enlace_publico=enlace_publico,
     superadmin=session.get("is_superadmin"))
 
 @app.route("/qr-publico.svg")
