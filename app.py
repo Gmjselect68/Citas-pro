@@ -32,8 +32,15 @@ else:
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=os.environ.get("CITA_PRO_BASE_URL", "").startswith("https://")
+    SESSION_COOKIE_SECURE=os.environ.get("CITA_PRO_BASE_URL", "").startswith("https://"),
+    # Tres imágenes de hasta 5 MB más margen para el multipart.
+    MAX_CONTENT_LENGTH=17 * 1024 * 1024,
 )
+
+
+@app.errorhandler(413)
+def solicitud_demasiado_grande(_error):
+    return "La solicitud supera el límite permitido de 17 MB.", 413
 
 
 @app.context_processor
@@ -45,6 +52,15 @@ def inyectar_token_csrf():
             session["_csrf_token"] = token
         return token
     return {"csrf_token": csrf_token}
+
+
+@app.template_filter("from_json")
+def filtro_json_seguro(valor):
+    try:
+        resultado = json.loads(valor or "[]")
+        return resultado if isinstance(resultado, list) else []
+    except (ValueError, TypeError):
+        return []
 
 
 @app.before_request
@@ -62,72 +78,268 @@ def proteger_solicitudes_post():
             return "Solicitud rechazada: token CSRF inválido.", 400
 
 DB = os.environ.get("CITA_PRO_DB_PATH", "citas.db")
+# En producción configura esta ruta en un volumen persistente de Railway.
+UPLOAD_DIR = Path(os.environ.get("CITA_PRO_UPLOAD_DIR", "uploads/servicios"))
+MAX_FOTO_BYTES = 5 * 1024 * 1024
+TIPOS_FOTO = {
+    "image/jpeg": (".jpg", b"\xff\xd8\xff"),
+    "image/png": (".png", b"\x89PNG\r\n\x1a\n"),
+    "image/webp": (".webp", b"RIFF"),
+}
+
+
+def guardar_fotos_servicio(archivos):
+    # Rechazar el exceso antes de leer los contenidos para limitar memoria.
+    archivos_validos = [a for a in archivos if a and a.filename]
+    if len(archivos_validos) > 3:
+        raise ValueError("Puedes subir hasta 3 fotografías por servicio.")
+
+    fotos = []
+    for archivo in archivos_validos:
+        contenido = archivo.read(MAX_FOTO_BYTES + 1)
+        archivo.stream.seek(0)
+        if len(contenido) > MAX_FOTO_BYTES:
+            raise ValueError("Cada fotografía debe pesar máximo 5 MB.")
+        mime = (archivo.mimetype or "").lower()
+        if mime not in TIPOS_FOTO:
+            raise ValueError("Solo se permiten imágenes JPG, PNG o WEBP.")
+        extension, firma = TIPOS_FOTO[mime]
+        if not contenido.startswith(firma):
+            raise ValueError("Una fotografía no tiene un formato válido.")
+        if mime == "image/webp" and contenido[8:12] != b"WEBP":
+            raise ValueError("La imagen WEBP no es válida.")
+        fotos.append((secrets.token_hex(16) + extension, contenido, mime))
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    guardadas = []
+    try:
+        for nombre, contenido, _mime in fotos:
+            destino = UPLOAD_DIR / nombre
+            with destino.open("xb") as f:
+                f.write(contenido)
+            guardadas.append(nombre)
+    except Exception:
+        eliminar_fotos_servicio(guardadas)
+        raise
+    return guardadas
+
+
+def eliminar_fotos_servicio(nombres):
+    for nombre in nombres:
+        if re.fullmatch(r"[a-f0-9]{32}\.(?:jpg|png|webp)", str(nombre)):
+            (UPLOAD_DIR / nombre).unlink(missing_ok=True)
+
 
 ESTILO = """
 <style>
+:root{
+ --fondo:#080d1b;
+ --superficie:#111a30;
+ --superficie2:#182440;
+ --borde:#293957;
+ --texto:#edf3ff;
+ --texto-suave:#9eacc4;
+ --azul:#3978ed;
+ --azul-hover:#528cff;
+ --dorado:#d6b36a;
+ --sombra:0 12px 32px rgba(0,0,0,.24);
+}
 *{box-sizing:border-box}
+html{min-height:100%;background:var(--fondo)}
 body{
  margin:0;
- background:#202B3B;
- color:#EDF2F7;
+ min-height:100vh;
+ background:var(--fondo);
+ color:var(--texto);
  font-family:Arial,sans-serif;
+ line-height:1.5;
 }
 header{
- background:#29384B;
- padding:22px;
- border-bottom:1px solid #40536A;
+ background:linear-gradient(135deg,#111d35,#172744);
+ padding:24px 20px;
+ border-bottom:1px solid var(--borde);
+ box-shadow:0 5px 22px rgba(0,0,0,.18);
 }
 header h1{
- color:#A9C7E8;
+ color:#fff;
  margin:0;
- letter-spacing:1px;
+ letter-spacing:.3px;
+ font-size:clamp(22px,4vw,30px);
 }
-main{max-width:850px;margin:auto;padding:18px}
+header p{color:var(--texto-suave)}
+main{
+ width:100%;
+ max-width:1000px;
+ margin:auto;
+ padding:22px 18px;
+}
 .card{
- background:#2D3C50;
- padding:19px;
- border:1px solid #40536A;
- border-radius:14px;
- margin-bottom:16px;
- box-shadow:0 5px 16px rgba(0,0,0,.14);
+ background:linear-gradient(145deg,var(--superficie),#101a2e);
+ padding:21px;
+ border:1px solid var(--borde);
+ border-radius:17px;
+ margin-bottom:18px;
+ box-shadow:var(--sombra);
 }
+h2,h3{color:#e4edff;line-height:1.3}
+h2{font-size:22px}
+h3{font-size:18px}
+p{overflow-wrap:anywhere}
+label{color:#dce6f8;font-weight:500}
 input,select,button{
  width:100%;
- padding:13px;
+ min-height:46px;
+ padding:12px 14px;
  margin:8px 0;
- border:1px solid #52677F;
- border-radius:9px;
+ border:1px solid var(--borde);
+ border-radius:11px;
  font-size:15px;
+ font-family:inherit;
 }
 input,select{
- background:#26364A;
- color:#F1F5F9;
+ background:#0c1528;
+ color:var(--texto);
 }
+input::placeholder{color:#8493ad}
 input:focus,select:focus{
- outline:2px solid #82A9D1;
- border-color:#82A9D1;
+ outline:2px solid rgba(57,120,237,.35);
+ border-color:var(--azul);
 }
-input::placeholder{color:#A0AEC0}
+input[type="checkbox"],input[type="radio"]{
+ width:auto;
+ min-height:auto;
+ accent-color:var(--azul);
+}
 button{
- background:#668DB5;
- color:#FFFFFF;
+ background:linear-gradient(135deg,var(--azul),#285bc4);
+ color:#fff;
+ border:1px solid #4b83ed;
  font-weight:bold;
  cursor:pointer;
- transition:background .2s;
+ transition:background .2s,transform .2s,box-shadow .2s;
 }
-button:hover{background:#7DA5CE}
-a{color:#A9C7E8}
-a:hover{color:#D2E5F8}
-small,.muted{color:#AAB8C8}
+button:hover{
+ background:var(--azul-hover);
+ box-shadow:0 5px 16px rgba(57,120,237,.22);
+}
+button:active{transform:scale(.99)}
+a{color:#83b5ff;text-decoration:none}
+a:hover{color:#c2dcff;text-decoration:underline}
+small,.muted{color:var(--texto-suave)}
 .cita{
- border-bottom:1px solid #465A70;
- padding:12px 0;
+ border-bottom:1px solid var(--borde);
+ padding:14px 0;
 }
-.dia{display:flex;align-items:center;gap:10px;margin:8px 0}
+.dia{
+ display:flex;
+ align-items:center;
+ gap:10px;
+ margin:8px 0;
+}
 .dia input{width:auto;margin:0}
 .dia label{display:flex;align-items:center;gap:10px}
-h2,h3{color:#D5E4F3}
-label{color:#DCE6F0}
+:focus-visible{
+ outline:2px solid var(--azul);
+ outline-offset:3px;
+}
+@media(max-width:600px){
+ header{padding:19px 16px}
+ main{padding:15px 12px}
+ .card{padding:17px;border-radius:14px}
+ input,select,button{font-size:16px}
+}
+
+/* Presentación del panel principal */
+.dashboard-header{
+ position:relative;
+ padding:30px 22px;
+ background:linear-gradient(125deg,#101c35,#1b3154);
+}
+.dashboard-header h1{font-size:clamp(25px,5vw,34px)}
+.dashboard-tag{
+ display:inline-block;
+ margin-top:12px;
+ padding:5px 11px;
+ border:1px solid #405d88;
+ border-radius:30px;
+ color:#a9c7f5;
+ font-size:11px;
+ letter-spacing:1.3px;
+}
+.dashboard-summary h2,.dashboard-actions h2{margin-top:0}
+.stats-grid{
+ display:grid;
+ grid-template-columns:repeat(3,minmax(0,1fr));
+ gap:12px;
+ margin:18px 0;
+}
+.stat{
+ min-width:0;
+ padding:17px 12px;
+ background:#182744;
+ border:1px solid #304361;
+ border-radius:13px;
+}
+.stat span,.income-panel span{
+ display:block;
+ color:#aabbd5;
+ font-size:13px;
+}
+.stat strong{
+ display:block;
+ margin-top:8px;
+ color:#fff;
+ font-size:27px;
+}
+.income-panel{
+ margin-top:18px;
+ padding:18px;
+ border:1px solid #665638;
+ border-radius:13px;
+ background:linear-gradient(120deg,#292719,#1b2030);
+}
+.income-panel strong{
+ display:block;
+ margin-top:7px;
+ color:#e4c77e;
+ font-size:30px;
+}
+.dashboard-actions a{
+ display:block;
+ padding:13px 15px;
+ margin:10px 0;
+ background:#182744;
+ border:1px solid #304361;
+ border-radius:11px;
+}
+.dashboard-qr{
+ display:block;
+ width:220px;
+ max-width:100%;
+ padding:12px;
+ margin:16px auto;
+ background:#fff;
+ border-radius:13px;
+}
+@media(max-width:480px){
+ .stats-grid{gap:8px}
+ .stat{padding:13px 8px}
+ .stat span{font-size:11px}
+ .stat strong{font-size:23px}
+ .income-panel strong{font-size:27px}
+}
+.servicio-publico{padding:14px 0;border-bottom:1px solid var(--borde)}
+.selector-servicio{cursor:pointer;border:1px solid transparent;border-radius:12px;padding:14px}
+.selector-servicio.seleccionado{border-color:var(--azul);background:rgba(57,120,237,.10)}
+.servicio-publico h3{margin:8px 0 4px}
+.servicio-publico p{margin:4px 0;color:var(--texto-suave)}
+.servicio-fotos{display:flex;gap:9px;overflow-x:auto;padding:4px 0}
+.servicio-fotos img{width:112px;height:90px;object-fit:cover;border-radius:11px;border:1px solid var(--borde)}
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.form-grid>div{min-width:0}
+textarea{width:100%;min-height:100px;padding:12px;background:#0c1528;color:var(--texto);border:1px solid var(--borde);border-radius:11px;font:inherit}
+input[type=file]{padding:9px;background:#0c1528;color:var(--texto)}
+@media(max-width:600px){.form-grid{grid-template-columns:1fr}}
 </style>
 """
 
@@ -214,6 +426,8 @@ def preparar():
         precio REAL NOT NULL
     )""")
     agregar_columna(con, "servicios", "business_id", "INTEGER DEFAULT 1")
+    agregar_columna(con, "servicios", "descripcion", "TEXT DEFAULT ''")
+    agregar_columna(con, "servicios", "imagenes", "TEXT DEFAULT '[]'")
 
     con.execute("""
     CREATE TABLE IF NOT EXISTS citas(
@@ -356,7 +570,7 @@ DIAS = [
 def crear_pagina_publica(negocio):
     con = db()
     servicios = con.execute("""
-        SELECT id,nombre,duracion,precio FROM servicios
+        SELECT id,nombre,duracion,precio,descripcion,imagenes FROM servicios
         WHERE business_id=? ORDER BY id
     """, (negocio["id"],)).fetchall()
     con.close()
@@ -387,7 +601,19 @@ def crear_pagina_publica(negocio):
       {% endwith %}
 
       {% if servicios %}
-      <form method="POST" action="{{accion}}"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <section class="servicios-publicos">
+        <h2>Servicios disponibles</h2>
+        {% for s in servicios %}
+          <article class="servicio-publico selector-servicio" data-servicio-id="{{s.id}}" tabindex="0" role="button" aria-label="Seleccionar {{s.nombre}}">
+            {% set fotos = s.imagenes|from_json %}
+            {% if fotos %}<div class="servicio-fotos">{% for foto in fotos %}<img src="{{url_for('servicio_foto', filename=foto)}}" alt="{{s.nombre}}" loading="lazy">{% endfor %}</div>{% endif %}
+            <h3>{{s.nombre}}</h3>
+            {% if s.descripcion %}<p>{{s.descripcion}}</p>{% endif %}
+            <small>{{s.duracion}} min · ${{"%.2f"|format(s.precio)}} MXN</small>
+          </article>
+        {% endfor %}
+      </section>
+      <form id="form-reserva" method="POST" action="{{accion}}"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <label>Nombre completo</label>
         <input name="cliente" required maxlength="100" placeholder="Tu nombre">
 
@@ -461,8 +687,26 @@ def crear_pagina_publica(negocio):
         estado.textContent = "Intenta nuevamente.";
       }
     }
-    servicio.addEventListener("change", cargarHorarios);
-    fecha.addEventListener("change", cargarHorarios);
+    if (servicio && fecha && hora && estado) {
+      const tarjetas = document.querySelectorAll(".selector-servicio");
+      const marcarTarjeta = () => {
+        tarjetas.forEach(t => t.classList.toggle("seleccionado", t.dataset.servicioId === servicio.value));
+      };
+      servicio.addEventListener("change", () => { marcarTarjeta(); cargarHorarios(); });
+      fecha.addEventListener("change", cargarHorarios);
+      tarjetas.forEach(t => {
+        const elegir = () => {
+          servicio.value = t.dataset.servicioId;
+          marcarTarjeta();
+          cargarHorarios();
+          document.getElementById("form-reserva")?.scrollIntoView({behavior:"smooth", block:"start"});
+        };
+        t.addEventListener("click", elegir);
+        t.addEventListener("keydown", e => {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); elegir(); }
+        });
+      });
+    }
     </script>
     </body></html>
     """,
@@ -729,6 +973,7 @@ def preparar_negocio_publico():
         nombres = request.form.getlist("servicio_nombre")
         duraciones = request.form.getlist("servicio_duracion")
         precios = request.form.getlist("servicio_precio")
+        descripciones = request.form.getlist("servicio_descripcion")
         try:
             desde = datetime.strptime(apertura, "%H:%M")
             hasta = datetime.strptime(cierre, "%H:%M")
@@ -740,15 +985,16 @@ def preparar_negocio_publico():
             if not dias or any(d not in validos for d in dias):
                 raise ValueError("Selecciona al menos un día de atención.")
             servicios = []
-            for n, d, pr in zip(nombres, duraciones, precios):
+            for n, d, pr, desc in zip(nombres, duraciones, precios, descripciones):
                 n = n.strip()
-                if not n and not d and not pr:
+                desc = desc.strip()
+                if not n and not d and not pr and not desc:
                     continue
                 duracion = int(d)
                 precio = float(pr)
                 if not n or not 5 <= duracion <= 480 or precio < 0:
                     raise ValueError("Revisa nombre, duración y precio de cada servicio.")
-                servicios.append({"nombre": n[:100], "duracion": duracion, "precio": precio})
+                servicios.append({"nombre": n[:100], "descripcion": desc[:1000], "duracion": duracion, "precio": precio})
             if not servicios:
                 raise ValueError("Agrega al menos un servicio antes de continuar.")
             if len(servicios) > 10:
@@ -786,7 +1032,7 @@ def preparar_negocio_publico():
     except (ValueError, TypeError):
         servicios_actuales = []
     con.close()
-    filas = servicios_actuales + [{"nombre":"", "duracion":"", "precio":""}
+    filas = servicios_actuales + [{"nombre":"", "descripcion":"", "duracion":"", "precio":""}
                                   for _ in range(max(0, 3-len(servicios_actuales)))]
     return render_template_string("""
     <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
@@ -805,13 +1051,36 @@ def preparar_negocio_publico():
       </label></div>{% endfor %}
       <h2>2. Servicios que ofrecerás</h2>
       <p class="muted">Agrega nombre, duración y precio. Puedes dejar filas vacías.</p>
-      {% for servicio in servicios %}<div class="card">
+      <div id="lista-servicios-borrador">
+      {% for servicio in servicios %}<div class="card servicio-borrador">
         <label>Nombre del servicio</label><input name="servicio_nombre" maxlength="100" value="{{servicio.nombre}}">
+        <label>Descripción</label><textarea name="servicio_descripcion" maxlength="1000">{{servicio.descripcion or ''}}</textarea>
         <label>Duración (minutos)</label><input type="number" name="servicio_duracion" min="5" max="480" value="{{servicio.duracion}}">
         <label>Precio (MXN)</label><input type="number" name="servicio_precio" min="0" step="0.01" value="{{servicio.precio}}">
       </div>{% endfor %}
+      </div>
+      <button type="button" id="agregar-servicio-borrador">Agregar otro servicio</button>
+      <p class="muted">Puedes preparar hasta 10 servicios. Las fotografías se agregan después desde el panel del negocio.</p>
       <button type="submit">Guardar borrador y continuar al registro</button>
-    </form></div><p class="muted">Tu agenda no será pública ni aceptará citas hasta completar la inscripción y autorizar la suscripción.</p>
+    </form>
+    <script>
+    (() => {
+      const lista = document.getElementById("lista-servicios-borrador");
+      const boton = document.getElementById("agregar-servicio-borrador");
+      if (!lista || !boton) return;
+      const actualizar = () => { boton.disabled = lista.querySelectorAll(".servicio-borrador").length >= 10; };
+      boton.addEventListener("click", () => {
+        if (lista.querySelectorAll(".servicio-borrador").length >= 10) return;
+        const fila = document.createElement("div");
+        fila.className = "card servicio-borrador";
+        fila.innerHTML = '<label>Nombre del servicio</label><input name="servicio_nombre" maxlength="100"><label>Descripción</label><textarea name="servicio_descripcion" maxlength="1000"></textarea><label>Duración (minutos)</label><input type="number" name="servicio_duracion" min="5" max="480"><label>Precio (MXN)</label><input type="number" name="servicio_precio" min="0" step="0.01">';
+        lista.appendChild(fila);
+        actualizar();
+      });
+      actualizar();
+    })();
+    </script>
+    </div><p class="muted">Tu agenda no será pública ni aceptará citas hasta completar la inscripción y autorizar la suscripción.</p>
     <p><a href="/login">Ya tengo una cuenta</a></p></main></body></html>
     """, estilo=ESTILO, mensaje=mensaje, d=datos, servicios=filas,
     dias=DIAS, marcados=(datos.get("dias_laborales", "").split(",") if datos else []))
@@ -869,10 +1138,11 @@ def registro_publico():
             servicios = json.loads(borrador["servicios_json"])
             for servicio in servicios:
                 con.execute("""
-                    INSERT INTO servicios(nombre,duracion,precio,business_id)
-                    VALUES(?,?,?,?)
+                    INSERT INTO servicios(nombre,duracion,precio,business_id,descripcion)
+                    VALUES(?,?,?,?,?)
                 """, (servicio["nombre"], int(servicio["duracion"]),
-                      float(servicio["precio"]), business_id))
+                      float(servicio["precio"]), business_id,
+                      str(servicio.get("descripcion", ""))[:1000]))
             ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             con.execute("""
                 INSERT INTO suscripciones(business_id,plan,estado,fecha_inicio,fecha_fin)
@@ -1007,16 +1277,18 @@ def dashboard():
     <!DOCTYPE html><html lang="es"><head>
     <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     {{estilo|safe}}</head><body>
-    <header><h1>{{negocio.nombre}}</h1><p>Panel de control CITA PRO</p></header>
+    <header class="dashboard-header"><h1>{{negocio.nombre}}</h1><p>Panel de control CITA PRO</p><span class="dashboard-tag">PANEL DE NEGOCIO</span></header>
     <main>
-    <div class="card"><h2>Resumen</h2>
-    <p>Total de citas: <b>{{total}}</b></p>
-    <p>Confirmadas: <b>{{confirmadas}}</b></p>
-    <p>Canceladas: <b>{{canceladas}}</b></p>
-    <h2>Ingresos potenciales</h2>
-    <h1>${{"%.2f"|format(ingresos)}}</h1>
+    <div class="card dashboard-summary"><h2>Resumen de actividad</h2>
+    <div class="stats-grid">
+    <div class="stat"><span>Total de citas</span><strong>{{total}}</strong></div>
+    <div class="stat"><span>Confirmadas</span><strong>{{confirmadas}}</strong></div>
+    <div class="stat"><span>Canceladas</span><strong>{{canceladas}}</strong></div>
     </div>
-    <div class="card"><h2>Administrar negocio</h2>
+    <div class="income-panel"><span>Ingresos potenciales</span>
+    <strong>${{"%.2f"|format(ingresos)}}</strong></div>
+    </div>
+    <div class="card dashboard-actions"><h2>Administrar negocio</h2>
     <p><a href="/admin">Ver reservaciones</a></p>
     <p><a href="/servicios">Administrar servicios</a></p>
     <p><a href="/configuracion">Configuración y días de trabajo</a></p>
@@ -1024,8 +1296,7 @@ def dashboard():
     {% if qr_disponible %}
     <h2>QR para tus clientes</h2>
     <p>Escanea este código para reservar una cita.</p>
-    <img src="/qr-publico.svg" alt="QR de reservas CITA PRO"
-         style="width:220px;max-width:100%;background:white;padding:10px;border-radius:8px">
+    <img class="dashboard-qr" src="/qr-publico.svg" alt="QR de reservas CITA PRO">
     <p><a href="/qr-publico.svg" download="CITA-PRO-QR.svg">Descargar QR en SVG</a></p>
     <p><button type="button" onclick="enviarQR()">Enviar QR</button></p>
     <p><button type="button" onclick="enviarEnlace()">Enviar enlace</button></p>
@@ -1213,31 +1484,187 @@ def configuracion():
     dias_marcados = (negocio["dias_laborales"] or "").split(",")
 
     return render_template_string("""
-    <!DOCTYPE html><html lang="es"><head>
-    <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    {{estilo|safe}}</head><body><header><h1>Configuración del negocio</h1></header>
-    <main><div class="card"><h2>Datos del establecimiento</h2>
-    <p>{{mensaje}}</p>
-    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <label>Nombre del negocio</label>
-    <input name="nombre" value="{{n.nombre}}" required maxlength="100">
-    <label>WhatsApp</label>
-    <input name="telefono" value="{{n.telefono}}" maxlength="20">
-    <label>Hora de apertura</label>
-    <input type="time" name="apertura" value="{{n.apertura}}" required>
-    <label>Hora de cierre</label>
-    <input type="time" name="cierre" value="{{n.cierre}}" required>
-    <h3>Días de atención</h3>
-    {% for numero,dia in dias %}
-    <div class="dia"><label>
-    <input type="checkbox" name="dias_laborales" value="{{numero}}"
-    {% if numero in marcados %}checked{% endif %}>{{dia}}
-    </label></div>
-    {% endfor %}
-    <button>Guardar cambios</button>
-    </form>
-    <a href="/dashboard">Volver al panel</a>
-    </div></main></body></html>
+    <!DOCTYPE html>
+    <html lang="es">
+    <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    {{estilo|safe}}
+    <style>
+    .config-header {
+        text-align:center;
+        padding:28px 18px;
+    }
+    .config-header h1 {
+        margin:0;
+        font-size:clamp(23px,5vw,32px);
+    }
+    .config-header p {
+        color:var(--texto-suave);
+        margin:8px 0 0;
+    }
+    .config-main {
+        width:min(100% - 28px,650px);
+        margin:24px auto 40px;
+    }
+    .config-card {
+        background:var(--superficie);
+        border:1px solid var(--borde);
+        border-radius:20px;
+        padding:22px;
+        box-shadow:0 12px 35px rgba(0,0,0,.18);
+    }
+    .config-section-title {
+        margin:0 0 6px;
+        font-size:20px;
+    }
+    .config-description {
+        color:var(--texto-suave);
+        font-size:14px;
+        margin:0 0 22px;
+    }
+    .config-field {
+        margin-bottom:18px;
+    }
+    .config-field label {
+        display:block;
+        margin-bottom:8px;
+        font-weight:600;
+    }
+    .config-field input {
+        width:100%;
+        box-sizing:border-box;
+    }
+    .config-hours {
+        display:grid;
+        grid-template-columns:1fr 1fr;
+        gap:14px;
+    }
+    .config-days {
+        display:grid;
+        grid-template-columns:repeat(4,minmax(0,1fr));
+        gap:10px;
+        margin:14px 0 24px;
+    }
+    .config-day {
+        display:flex;
+        align-items:center;
+        justify-content:center;
+        gap:7px;
+        padding:12px 5px;
+        border:1px solid var(--borde);
+        border-radius:12px;
+        background:var(--superficie2);
+        font-size:13px;
+        cursor:pointer;
+    }
+    .config-day input {
+        width:16px;
+        height:16px;
+        margin:0;
+        accent-color:var(--azul);
+    }
+    .config-save {
+        width:100%;
+        padding:15px;
+        font-size:16px;
+        font-weight:700;
+    }
+    .config-message {
+        padding:12px;
+        margin:14px 0;
+        border-radius:10px;
+        background:var(--superficie2);
+        color:var(--texto);
+    }
+    .config-back {
+        display:block;
+        text-align:center;
+        margin-top:22px;
+        color:var(--texto-suave);
+        text-decoration:none;
+    }
+    @media(max-width:420px) {
+        .config-card {padding:17px;}
+        .config-days {grid-template-columns:repeat(2,minmax(0,1fr));}
+    }
+    </style>
+    </head>
+    <body>
+    <header class="config-header">
+        <h1>Configuración del negocio</h1>
+        <p>Administra la información y los horarios de atención</p>
+    </header>
+    <main class="config-main">
+    <div class="config-card">
+        <h2 class="config-section-title">Información general</h2>
+        <p class="config-description">
+            Mantén actualizados los datos de tu establecimiento.
+        </p>
+
+        {% if mensaje %}
+        <div class="config-message" role="status">{{mensaje}}</div>
+        {% endif %}
+
+        <form method="POST">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+
+        <div class="config-field">
+            <label for="nombre">Nombre del negocio</label>
+            <input id="nombre" name="nombre"
+                   value="{{n.nombre}}" required maxlength="100">
+        </div>
+
+        <div class="config-field">
+            <label for="telefono">WhatsApp de contacto</label>
+            <input id="telefono" name="telefono"
+                   value="{{n.telefono}}" maxlength="20">
+        </div>
+
+        <h3>Horario de atención</h3>
+        <p class="config-description">
+            Define a qué hora comienza y termina tu jornada.
+        </p>
+
+        <div class="config-hours">
+            <div class="config-field">
+                <label for="apertura">Hora de apertura</label>
+                <input id="apertura" type="time" name="apertura"
+                       value="{{n.apertura}}" required>
+            </div>
+            <div class="config-field">
+                <label for="cierre">Hora de cierre</label>
+                <input id="cierre" type="time" name="cierre"
+                       value="{{n.cierre}}" required>
+            </div>
+        </div>
+
+        <h3>Días de atención</h3>
+        <p class="config-description">
+            Selecciona los días en los que recibes reservaciones.
+        </p>
+
+        <div class="config-days">
+        {% for numero,dia in dias %}
+            <label class="config-day">
+                <input type="checkbox" name="dias_laborales"
+                       value="{{numero}}"
+                       {% if numero in marcados %}checked{% endif %}>
+                {{dia}}
+            </label>
+        {% endfor %}
+        </div>
+
+        <button class="config-save" type="submit">
+            Guardar cambios
+        </button>
+        </form>
+    </div>
+
+    <a class="config-back" href="/dashboard">← Volver al panel</a>
+    </main>
+    </body>
+    </html>
     """, estilo=ESTILO, n=negocio, dias=DIAS,
     marcados=dias_marcados, mensaje=mensaje)
 
@@ -1277,22 +1704,36 @@ def administrar_servicios():
     con = db()
     mensaje = ""
     negocio_id = session["business_id"]
+    fotos = []
 
     if request.method == "POST":
-        nombre = request.form.get("nombre","").strip()
         try:
-            duracion = int(request.form.get("duracion","0"))
-            precio = float(request.form.get("precio","-1"))
+            nombre = request.form.get("nombre", "").strip()
+            descripcion = request.form.get("descripcion", "").strip()
+            duracion = int(request.form.get("duracion", "0"))
+            precio = float(request.form.get("precio", "-1"))
             if not nombre or not 5 <= duracion <= 480 or precio < 0:
-                raise ValueError()
+                raise ValueError("Revisa nombre, duración y precio.")
+            fotos = guardar_fotos_servicio(request.files.getlist("fotos"))
             con.execute("""
-                INSERT INTO servicios(nombre,duracion,precio,business_id)
-                VALUES(?,?,?,?)
-            """, (nombre[:100],duracion,precio,negocio_id))
+                INSERT INTO servicios(nombre,duracion,precio,business_id,descripcion,imagenes)
+                VALUES(?,?,?,?,?,?)
+            """, (nombre[:100], duracion, precio, negocio_id,
+                  descripcion[:1000], json.dumps(fotos)))
             con.commit()
             mensaje = "Servicio agregado correctamente."
-        except ValueError:
-            mensaje = "Revisa los datos ingresados."
+            fotos = []  # Ya pertenecen al registro confirmado.
+        except (ValueError, TypeError) as e:
+            con.rollback()
+            eliminar_fotos_servicio(fotos)
+            fotos = []
+            mensaje = str(e) or "Revisa los datos ingresados."
+        except Exception:
+            con.rollback()
+            eliminar_fotos_servicio(fotos)
+            fotos = []
+            app.logger.exception("Error al guardar un servicio")
+            mensaje = "No se pudo guardar el servicio. Inténtalo de nuevo."
 
     servicios = con.execute("""
         SELECT * FROM servicios WHERE business_id=? ORDER BY id
@@ -1300,69 +1741,108 @@ def administrar_servicios():
     con.close()
 
     return render_template_string("""
-    <!DOCTYPE html><html lang="es"><head>
-    <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    {{estilo|safe}}</head><body><header><h1>Servicios del negocio</h1></header>
-    <main><div class="card"><h2>Agregar servicio</h2><p>{{mensaje}}</p>
-    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <label>Nombre</label><input name="nombre" required maxlength="100">
-    <label>Duración en minutos</label>
-    <input type="number" name="duracion" min="5" max="480" required>
-    <label>Precio en pesos</label>
-    <input type="number" name="precio" min="0" step="0.01" required>
-    <button>Agregar servicio</button></form></div>
+    <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Servicios | CITA PRO</title>{{estilo|safe}}</head><body>
+    <header><h1>Servicios del negocio</h1><p>Administra lo que ofreces a tus clientes</p></header>
+    <main><div class="card"><h2>Agregar servicio</h2><p role="status">{{mensaje}}</p>
+    <form method="POST" enctype="multipart/form-data"><input type="hidden" name="_csrf_token" value="{{csrf_token()}}">
+    <label>Nombre del servicio</label><input name="nombre" required maxlength="100" placeholder="Ej. Consulta inicial">
+    <label>Descripción</label><textarea name="descripcion" maxlength="1000" placeholder="Describe qué incluye este servicio"></textarea>
+    <div class="form-grid"><div><label>Duración (minutos)</label><input type="number" name="duracion" min="5" max="480" required></div>
+    <div><label>Precio (MXN)</label><input type="number" name="precio" min="0" step="0.01" required></div></div>
+    <label>Fotografías (hasta 3, máximo 5 MB cada una)</label><input type="file" name="fotos" accept="image/jpeg,image/png,image/webp" multiple>
+    <button type="submit">Agregar servicio</button></form></div>
     <div class="card"><h2>Servicios registrados</h2>
-    {% for s in servicios %}
-    <p><b>{{s.nombre}}</b><br>{{s.duracion}} minutos — ${{"%.2f"|format(s.precio)}}</p>
-    <a href="/servicio/{{s.id}}/editar">Editar</a>
-    <form method="POST" action="/servicio/{{s.id}}/eliminar"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <button style="background:#b91c1c">Eliminar servicio</button></form>
-    {% else %}<p>No hay servicios registrados.</p>{% endfor %}
-    </div><a href="/dashboard">Volver al panel</a></main></body></html>
+    {% for s in servicios %}<article class="servicio-publico">
+    {% set fotos=s.imagenes|from_json %}{% if fotos %}<div class="servicio-fotos">{% for foto in fotos %}<img src="{{url_for('servicio_foto',filename=foto)}}" alt="{{s.nombre}}">{% endfor %}</div>{% endif %}
+    <h3>{{s.nombre}}</h3>{% if s.descripcion %}<p>{{s.descripcion}}</p>{% endif %}
+    <small>{{s.duracion}} minutos · ${{"%.2f"|format(s.precio)}} MXN</small><p><a href="/servicio/{{s.id}}/editar">Editar servicio</a></p>
+    <form method="POST" action="/servicio/{{s.id}}/eliminar"><input type="hidden" name="_csrf_token" value="{{csrf_token()}}"><button style="background:#9f2525">Eliminar servicio</button></form>
+    </article>{% else %}<p>No hay servicios registrados.</p>{% endfor %}</div><a href="/dashboard">Volver al panel</a></main></body></html>
     """, estilo=ESTILO, servicios=servicios, mensaje=mensaje)
+
+
+@app.route("/media/servicios/<filename>")
+def servicio_foto(filename):
+    if not re.fullmatch(r"[a-f0-9]{32}\.(?:jpg|png|webp)", filename):
+        return "Archivo no encontrado", 404
+    ruta = UPLOAD_DIR / filename
+    if not ruta.is_file():
+        return "Archivo no encontrado", 404
+    mime = {".jpg":"image/jpeg", ".png":"image/png", ".webp":"image/webp"}[ruta.suffix]
+    return send_file(ruta, mimetype=mime, conditional=True, max_age=86400)
 
 @app.route("/servicio/<int:sid>/editar", methods=["GET","POST"])
 @requiere_login
 def editar_servicio(sid):
     con = db()
-    servicio = con.execute("""
-        SELECT * FROM servicios WHERE id=? AND business_id=?
-    """, (sid,session["business_id"])).fetchone()
-
+    servicio = con.execute("SELECT * FROM servicios WHERE id=? AND business_id=?",
+                           (sid, session["business_id"])).fetchone()
     if not servicio:
         con.close()
-        return "Servicio no encontrado",404
+        return "Servicio no encontrado", 404
 
     mensaje = ""
     if request.method == "POST":
-        nombre = request.form.get("nombre","").strip()
+        nuevas = []
         try:
-            duracion = int(request.form.get("duracion","0"))
-            precio = float(request.form.get("precio","-1"))
+            nombre = request.form.get("nombre", "").strip()
+            descripcion = request.form.get("descripcion", "").strip()
+            duracion = int(request.form.get("duracion", "0"))
+            precio = float(request.form.get("precio", "-1"))
             if not nombre or not 5 <= duracion <= 480 or precio < 0:
-                raise ValueError()
-            con.execute("""
-                UPDATE servicios SET nombre=?,duracion=?,precio=?
-                WHERE id=? AND business_id=?
-            """, (nombre[:100],duracion,precio,sid,session["business_id"]))
+                raise ValueError("Revisa nombre, duración y precio.")
+
+            originales = filtro_json_seguro(servicio["imagenes"])
+            solicitadas = set(request.form.getlist("quitar_foto"))
+            # Solo se permite borrar archivos que ya pertenecen a este servicio.
+            borrar = {f for f in originales if f in solicitadas}
+            actuales = [f for f in originales if f not in borrar]
+
+            archivos_nuevos = [a for a in request.files.getlist("fotos") if a and a.filename]
+            if len(actuales) + len(archivos_nuevos) > 3:
+                raise ValueError("El servicio puede tener máximo 3 fotografías en total.")
+            nuevas = guardar_fotos_servicio(archivos_nuevos)
+
+            imagenes = actuales + nuevas
+            con.execute("""UPDATE servicios SET nombre=?,duracion=?,precio=?,descripcion=?,imagenes=?
+                          WHERE id=? AND business_id=?""",
+                        (nombre[:100], duracion, precio, descripcion[:1000],
+                         json.dumps(imagenes), sid, session["business_id"]))
             con.commit()
+            nuevas = []  # Ya están asociadas al servicio.
+            try:
+                eliminar_fotos_servicio(borrar)
+            except OSError:
+                # La actualización ya quedó confirmada; no invalidar las fotos nuevas.
+                app.logger.exception("No se pudieron limpiar fotos antiguas del servicio %s", sid)
             con.close()
             return redirect("/servicios")
-        except ValueError:
-            mensaje = "Revisa los datos ingresados."
+        except (ValueError, TypeError) as e:
+            con.rollback()
+            eliminar_fotos_servicio(nuevas)
+            mensaje = str(e) or "Revisa los datos ingresados."
+        except Exception:
+            con.rollback()
+            eliminar_fotos_servicio(nuevas)
+            app.logger.exception("Error al actualizar el servicio %s", sid)
+            mensaje = "No se pudieron guardar los cambios. Inténtalo de nuevo."
 
+    servicio = con.execute("SELECT * FROM servicios WHERE id=? AND business_id=?",
+                           (sid, session["business_id"])).fetchone()
     con.close()
     return render_template_string("""
-    <!DOCTYPE html><html lang="es"><head>
-    <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    {{estilo|safe}}</head><body><header><h1>Editar servicio</h1></header>
-    <main><div class="card"><p>{{mensaje}}</p>
-    <form method="POST"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-    <label>Nombre</label><input name="nombre" value="{{s.nombre}}" required>
-    <label>Duración</label><input type="number" name="duracion" min="5" max="480" value="{{s.duracion}}" required>
-    <label>Precio</label><input type="number" name="precio" min="0" step="0.01" value="{{s.precio}}" required>
-    <button>Guardar cambios</button></form>
-    <a href="/servicios">Volver</a></div></main></body></html>
+    <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Editar servicio | CITA PRO</title>{{estilo|safe}}</head><body><header><h1>Editar servicio</h1><p>Actualiza la información que verán tus clientes</p></header>
+    <main><div class="card"><p role="status">{{mensaje}}</p><form method="POST" enctype="multipart/form-data">
+    <input type="hidden" name="_csrf_token" value="{{csrf_token()}}">
+    <label>Nombre del servicio</label><input name="nombre" value="{{s.nombre}}" required maxlength="100">
+    <label>Descripción</label><textarea name="descripcion" maxlength="1000">{{s.descripcion or ''}}</textarea>
+    <div class="form-grid"><div><label>Duración (minutos)</label><input type="number" name="duracion" min="5" max="480" value="{{s.duracion}}" required></div>
+    <div><label>Precio (MXN)</label><input type="number" name="precio" min="0" step="0.01" value="{{s.precio}}" required></div></div>
+    {% set fotos=s.imagenes|from_json %}{% if fotos %}<h3>Fotografías actuales</h3><div class="servicio-fotos">{% for foto in fotos %}<label><img src="{{url_for('servicio_foto',filename=foto)}}" alt="Foto del servicio"><span><input type="checkbox" name="quitar_foto" value="{{foto}}"> Quitar</span></label>{% endfor %}</div>{% endif %}
+    <label>Agregar fotografías (máximo 3 en total, 5 MB cada una)</label><input type="file" name="fotos" accept="image/jpeg,image/png,image/webp" multiple>
+    <button type="submit">Guardar cambios</button></form><a href="/servicios">Volver a servicios</a></div></main></body></html>
     """, estilo=ESTILO, s=servicio, mensaje=mensaje)
 
 @app.route("/servicio/<int:sid>/eliminar", methods=["POST"])
@@ -1378,11 +1858,15 @@ def eliminar_servicio(sid):
         con.close()
         return "No se puede eliminar: tiene citas registradas. Puedes editarlo.",409
 
+    fila = con.execute("SELECT imagenes FROM servicios WHERE id=? AND business_id=?",
+                       (sid, session["business_id"])).fetchone()
     con.execute("""
         DELETE FROM servicios WHERE id=? AND business_id=?
     """, (sid,session["business_id"]))
     con.commit()
     con.close()
+    if fila:
+        eliminar_fotos_servicio(filtro_json_seguro(fila["imagenes"]))
     return redirect("/servicios")
 
 @app.route("/cancelar/<int:cid>", methods=["POST"])
